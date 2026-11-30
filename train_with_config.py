@@ -65,8 +65,8 @@ if __name__ == "__main__":
         epochs=args.epochs,
         warmup_percentage=0.1,
         max_grad_norm=1.0,
-        learning_rate=3e-4,
-        weight_decay=1e-5,
+        learning_rate=5e-5,
+        weight_decay=1e-4,
         adam_betas=(0.9, 0.95),
         features_path_train="dataset/cityscapes/cityscapes_dinov3_vits_features/train",
         # features_path_valid="dataset/dataset_AnomalyTrack/AnomalyTrack_dinov3_vits_features/images",
@@ -76,7 +76,7 @@ if __name__ == "__main__":
         best_checkpoint_path=f"best_jet_dino_{args.tag_name}.pt", # incase of early stopping, the best model out of last 5 epochs will be saved here
         log_dir="logs",
         patience=5, # early stopping patience
-        min_delta=1e-4, # min decrease in val_bpd to not increase the patience counter
+        min_delta=0.05, # min increase in val_aupr to not increase the patience counter
         metrics= f"metrics_{args.tag_name}",
         val_dir = val_dir
     )

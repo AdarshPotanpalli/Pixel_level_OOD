@@ -182,10 +182,6 @@ def run_patch_inference_without_logs(
     orig_jet_model = orig_jet_model.to(device)
     orig_jet_model.eval()
 
-    # Freeze weights
-    for p in dino_model.parameters(): p.requires_grad = False
-    for p in orig_jet_model.parameters(): p.requires_grad = False
-
     # ==========================================
     # 2. Preprocess Single Image (No Resize)
     # ==========================================

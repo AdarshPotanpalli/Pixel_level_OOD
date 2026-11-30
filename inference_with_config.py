@@ -16,8 +16,8 @@ jet_config = dict(
     patch_size=1,
     patch_dim=384,
     n_patches=9,
-    coupling_layers=16,
-    block_depth=4,
+    coupling_layers=8,
+    block_depth=2,
     block_width=192,
     num_heads=3,
     scale_factor=2.0,
@@ -103,7 +103,7 @@ def inference_and_interpolation(JET_CHECKPOINT:str, SAMPLE_IMAGE:str, output_png
 if __name__ == "__main__":
     SAMPLE_IMAGE = "dataset/dataset_AnomalyTrack/images/validation0000.jpg"
     # SAMPLE_IMAGE = "dataset/cityscapes/leftImg8bit/test/berlin/berlin_000000_000019_leftImg8bit.png"
-    JET_CHECKPOINT = "src/jet_dino.pt"
+    JET_CHECKPOINT = "src/best_jet_dino_8M_10epochs.pt"
     
     # sample_images = ["dataset/dataset_AnomalyTrack/images/validation0000.jpg",
     #                  "dataset/dataset_AnomalyTrack/images/validation0001.jpg",
@@ -140,9 +140,9 @@ if __name__ == "__main__":
             score_map = inference_and_interpolation(JET_CHECKPOINT=JET_CHECKPOINT, 
                                         SAMPLE_IMAGE= sample_image,
                                         output_png= output_filename,
-                                        image_interpolate_factor = 2,
-                                        feature_map_interpolate_factor = 2,
-                                        anomaly_scores_interpolate_factor = 4)
+                                        image_interpolate_factor = 1,
+                                        feature_map_interpolate_factor = 1,
+                                        anomaly_scores_interpolate_factor = 16)
             anomaly_score_maps.append(score_map)
         
         evaluation_metrics = evaluate_dataset(bpd_maps= anomaly_score_maps, mask_paths= label_masks)
