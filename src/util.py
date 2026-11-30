@@ -187,27 +187,48 @@ from torch.utils.data import Dataset
 
 
 class RawFeatureDataset(Dataset):
+    
+    def __init__(self, feature_dir, is_train=True, noise_scale=0.015, channel_drop=0.05):
 
-  def __init__(self, feature_dir):
-    # Store sorted paths (near-zero RAM usage)
-    self.feature_paths = sorted(Path(feature_dir).rglob("*.pt"))
-    if not self.feature_paths:
-      raise RuntimeError(f"No feature map files found in {feature_dir}")
+        self.feature_paths = sorted(Path(feature_dir).rglob("*.pt"))
+        if not self.feature_paths:
+            raise RuntimeError(f"No feature map files found in {feature_dir}")
+        self.is_train = is_train
+        self.noise_scale = noise_scale
+        self.channel_drop = channel_drop
 
-  def __len__(self):
-    # The dataset size is simply the number of feature map files on disk
-    return len(self.feature_paths)
+    def __len__(self):
+        return len(self.feature_paths)
 
-  def __getitem__(self, index):
-    # 1. Load single file into CPU RAM
-    feature_path = self.feature_paths[index]
-    features = t.load(feature_path, map_location="cpu")
+    def __getitem__(self, index):
+        feature_path = self.feature_paths[index]
+        features = t.load(feature_path, map_location="cpu")
 
-    if isinstance(features, dict):
-      features = features["features"]
+        if isinstance(features, dict):
+            features = features["features"]
 
-    # 2. Return raw feature map tensor: shape (64, 128, 384)
-    return features.float()
+        # Shape: (H, W, C) -> e.g., (64, 128, 384)
+        features = features.float()
+
+        if self.is_train:
+            # 1. Random Horizontal Flip (along W dimension = dim 1)
+            if t.rand(1).item() < 0.5:
+                features = t.flip(features, dims=[1])
+
+            # 2. Structured Channel Dropout (permute to (1, C, H, W) for dropout2d)
+            if self.channel_drop > 0.0:
+                features = (
+                    F.dropout2d(features.permute(2, 0, 1).unsqueeze(0), p=self.channel_drop, training=True)
+                    .squeeze(0)
+                    .permute(1, 2, 0)
+                )
+
+            # 3. Gaussian Jitter (continuous dequantization)
+            if self.noise_scale > 0.0:
+                noise_std = self.noise_scale * features.std()
+                features = features + t.randn_like(features) * noise_std
+
+        return features
 
 # ================ Dataset for 3X3 feature map patches ====================
 

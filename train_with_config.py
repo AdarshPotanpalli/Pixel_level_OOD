@@ -1,6 +1,7 @@
 from src.train import train
 import torch as t
 import argparse
+from pathlib import Path
 
 parser = argparse.ArgumentParser(description= "CLI configurations for JeT training")
 parser.add_argument(
@@ -54,6 +55,7 @@ jet_config = dict(
 )
 
 if __name__ == "__main__":
+    val_dir = Path("dataset/dataset_AnomalyTrack")
     train(
         jet_config=jet_config,
         image_batch_size=32, # so that we run unfold on a image_batch_size images at once
@@ -67,7 +69,7 @@ if __name__ == "__main__":
         weight_decay=1e-5,
         adam_betas=(0.9, 0.95),
         features_path_train="dataset/cityscapes/cityscapes_dinov3_vits_features/train",
-        features_path_valid="dataset/dataset_AnomalyTrack/AnomalyTrack_dinov3_vits_features/images",
+        # features_path_valid="dataset/dataset_AnomalyTrack/AnomalyTrack_dinov3_vits_features/images",
         num_workers=2, # during debug set it to 1, else 2
         patch_stride=3, # stride for getting 3X3 patch grid using unfold
         checkpoint_path= f"jet_dino_{args.tag_name}.pt", # checkpoint path if all epochs are completed
@@ -75,5 +77,6 @@ if __name__ == "__main__":
         log_dir="logs",
         patience=5, # early stopping patience
         min_delta=1e-4, # min decrease in val_bpd to not increase the patience counter
-        metrics= f"metrics_{args.tag_name}"
+        metrics= f"metrics_{args.tag_name}",
+        val_dir = val_dir
     )

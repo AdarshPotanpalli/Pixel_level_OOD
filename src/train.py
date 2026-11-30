@@ -13,6 +13,15 @@ from src import Jet
 from src.util import bits_per_dim
 from src.util import cosine_schedule
 from src.util import FeatureWindowDataset, RawFeatureDataset
+from transformers import AutoModel
+from dotenv import load_dotenv
+from pathlib import Path
+from PIL import Image
+from src.inference import run_patch_inference_without_logs
+from src.util import evaluate_dataset
+
+load_dotenv()
+hf_token= os.getenv("HF_TOKEN")
 
 def train(
     jet_config={}, # configuration bassed to jet
@@ -22,11 +31,10 @@ def train(
     epochs=50,
     warmup_percentage=0.1, # percentage of training steps for learning rate warmup
     max_grad_norm=1.0, # max grad allowed before clipping
-    learning_rate=3e-4,
-    weight_decay=1e-5, # AdamW weight decay
+    learning_rate=5e-5,
+    weight_decay=1e-4, # AdamW weight decay
     adam_betas=(0.9, 0.95), # coffecients of AdamW
     features_path_train="/mnt/wsl/l/train_features", # feature maps train path
-    features_path_valid="/mnt/wsl/l/val_features", # feature maps validation path
     num_workers=2,
     patch_stride=3,
     device="cuda",
@@ -34,10 +42,16 @@ def train(
     best_checkpoint_path="best_jet_dino.pt",
     log_dir="logs",
     patience=5,
-    min_delta=1e-4,
-    metrics="metrics"
+    min_delta=0.05,
+    metrics="metrics",
+    dinov3_model_name: str = "facebook/dinov3-vits16-pretrain-lvd1689m",
+    val_dir: str = Path("dataset/dataset_AnomalyTrack"),
+    image_interpolate_factor = 1,
+    feature_map_interpolate_factor = 1,
+    anomaly_scores_interpolate_factor = 16
 ):
     t.set_float32_matmul_precision("medium")
+    val_dir = Path(val_dir)
     
     # Setup logging directory and file paths
     os.makedirs(log_dir, exist_ok=True)
@@ -46,16 +60,18 @@ def train(
 
     if not os.path.exists(csv_log_path):
         with open(csv_log_path, "w") as f:
-            f.write("epoch,train_bpd,train_nll,train_logdet,val_bpd,val_nll,val_logdet,lr\n")
+            f.write(
+                "epoch,train_bpd,train_nll,train_logdet,val_aupr,val_fpr95tpr,lr\n"
+            )
 
     metrics_history = []
-    best_val_bpd = float("inf")
+    best_val_aupr = 0
     patience_counter = 0
 
     print(f"[INFO] Creating train and val dataset")
     
     dataset = RawFeatureDataset(features_path_train)
-    val_dataset = RawFeatureDataset(features_path_valid)
+    # val_dataset = RawFeatureDataset(features_path_valid, is_train= False)
     
     # Get configuration from a sample
     sample_shape = dataset[0].shape # e.g., (64, 128, 384) -> (H, W, C)
@@ -69,16 +85,19 @@ def train(
         dataset, batch_size=image_batch_size, num_workers=num_workers, drop_last=True,
         pin_memory=t.cuda.is_available(), shuffle=True,
     )
-    val_dataloader = DataLoader(
-        val_dataset, batch_size=image_batch_size, num_workers=num_workers,
-        pin_memory=t.cuda.is_available(), shuffle=False,
-    )
+    # Gather validation paths once before the epoch loop
+    val_images_dir = val_dir / "images"
+    val_masks_dir = val_dir / "labels_masks"
+    val_images = sorted(str(p) for p in val_images_dir.glob("validation*.jpg"))
+    val_masks = sorted(str(p) for p in val_masks_dir.glob("*_labels_semantic_color.png"))
 
     print(f"[INFO] Creating JeT model based on given configuration")
     orig_model = Jet(**jet_config).to(device)
     print(f"# Params: {sum(p.numel() for p in orig_model.parameters() if p.requires_grad):,}")
     
     model = orig_model if device == "cpu" else t.compile(orig_model)
+    dino_model = AutoModel.from_pretrained(dinov3_model_name, token=hf_token).to(device)
+
 
     print(f"[INFO] Configuring optimizer and lr scheduler")
     opt = t.optim.AdamW(model.parameters(), betas=adam_betas, weight_decay=weight_decay, lr=learning_rate)
@@ -112,6 +131,12 @@ def train(
         
         for image_feature_map in dataloader:
             image_feature_map = image_feature_map.to(device)
+            
+            if patch_stride > 1:
+                dy = t.randint(0, patch_stride, (1,)).item()
+                dx = t.randint(0, patch_stride, (1,)).item()
+                image_feature_map = image_feature_map[:, dy:, dx:, :]
+            
             b, h, w, c = image_feature_map.shape
             
             x_perm = image_feature_map.permute(0, 3, 1, 2)
@@ -162,43 +187,46 @@ def train(
         model.eval()
         t.save(dict(model=orig_model.state_dict(), opt=opt.state_dict(), epoch=epoch), checkpoint_path)
         
-        # Validation Loop
-        val_bpd, val_nll, val_logdet = 0.0, 0.0, 0.0
-        val_patch_batches = 0
+        # ===================== Validation Loop ===========================
         
-        # FIX 3: Fix validation progress bar total
-        val_pbar = tqdm(total=len(val_dataloader) * batches_per_step, desc="Validating", leave=False)
+        bpd_maps = []
+        for img_path in tqdm(val_images, desc= "validaitation"):
+            # Reads the checkpoint you just saved at the end of the epoch
+            val_bpds, _, _, _, out_shape = run_patch_inference_without_logs(
+                dino_model= dino_model,
+                orig_jet_model= model,
+                image_path=img_path,
+                image_interpolate_factor= image_interpolate_factor,
+                feature_map_interpolate_factor= feature_map_interpolate_factor
+            )
+            
+            # 2. Reshape into the valid sliding-window grid (62x126)
+            spatial_bpd_map = val_bpds.reshape(out_shape)
+
+            padded_features = F.pad(
+                        spatial_bpd_map.unsqueeze(0).unsqueeze(0), 
+                        pad=(1, 1, 1, 1), 
+                        mode="replicate"
+                    )
+            native_scoremap_tensor = F.interpolate(
+                        padded_features, 
+                        scale_factor= anomaly_scores_interpolate_factor, 
+                        mode="bilinear", 
+                        align_corners=False
+                    ).squeeze()
+            scoremap_numpy = native_scoremap_tensor.cpu().numpy()
+            bpd_maps.append(scoremap_numpy)
+
+        # 3. Call your existing evaluate_dataset function directly
+        val_metrics = evaluate_dataset(bpd_maps=bpd_maps, mask_paths=val_masks)
+        val_aupr = val_metrics["AUPR (%)"]
+        val_fpr95 = val_metrics["FPR@95TPR (%)"]
+        print(
+            f"Epoch {epoch+1} SMIYC Val - AUPR: {val_aupr:.2f}%, FPR@95TPR:"
+            f" {val_fpr95:.2f}%"
+        )
         
-        with t.no_grad():
-            for image_feature_map in val_dataloader:
-                image_feature_map = image_feature_map.to(device)
-                b, h, w, c = image_feature_map.shape
-                
-                x_perm = image_feature_map.permute(0, 3, 1, 2)
-                patches = F.unfold(x_perm, kernel_size=3, stride=patch_stride)
-                patches = patches.transpose(1, 2).reshape(-1, c, 3, 3).permute(0, 2, 3, 1).contiguous()
-                
-                total_image_patches = patches.shape[0]
-                for i in range(0, total_image_patches, batch_size):
-                    x = patches[i : i + batch_size]
-                    
-                    # with t.autocast("cuda", dtype=t.float16):
-                    logits, logdet = model(x)
-                    bpd, nll, logdet = bits_per_dim(logits, logdet, patch_dim_count)
-                    
-                    val_bpd += bpd.detach().cpu().item()
-                    val_nll += nll.detach().cpu().item()
-                    val_logdet += logdet.detach().cpu().item()
-                    val_patch_batches += 1
-                    val_pbar.update(1)
-                    
-        val_pbar.close()
-        
-        # FIX 4: Divide by total structural micro-batches evaluated, not total images
-        val_bpd /= val_patch_batches
-        val_nll /= val_patch_batches
-        val_logdet /= val_patch_batches
-        print(f"Epoch {epoch+1} Validation Metrics - bpd: {val_bpd:.4f}, nll: {val_nll:.4f}, logdet: {val_logdet:.4f}")
+        print(f"Epoch {epoch+1} Validation Metrics - aupr: {val_aupr:.4f}, fpr95tpr: {val_fpr95:.4f}")
 
         # -------------------------------------------------------------
         # Log validation metrics & execute early stopping
@@ -210,34 +238,49 @@ def train(
             "train_bpd": train_bpd,
             "train_nll": train_nll,
             "train_logdet": train_logdet,
-            "val_bpd": val_bpd,
-            "val_nll": val_nll,
-            "val_logdet": val_logdet,
+            "val_aupr": val_aupr,
+            "val_fpr95tpr": val_fpr95,
             "lr": curr_lr,
         }
         metrics_history.append(log_entry)
 
         with open(csv_log_path, "a") as f:
-            f.write(
-                f"{epoch+1},{train_bpd:.6f},{train_nll:.6f},{train_logdet:.6f},"
-                f"{val_bpd:.6f},{val_nll:.6f},{val_logdet:.6f},{curr_lr:.8f}\n"
-            )
+          f.write(
+              f"{epoch+1},{train_bpd:.6f},{train_nll:.6f},{train_logdet:.6f},"
+              f"{val_aupr:.4f},{val_fpr95:.4f},{curr_lr:.8f}\n"
+          )
 
         with open(json_log_path, "w") as f:
-            json.dump(metrics_history, f, indent=4)
+          json.dump(metrics_history, f, indent=4)
 
-        # Early stopping logic (patience = 5 epochs)
-        if val_bpd < (best_val_bpd - min_delta):
-            print(f"  [+] Validation BPD improved from {best_val_bpd:.4f} to {val_bpd:.4f}. Saving best model.")
-            best_val_bpd = val_bpd
-            patience_counter = 0
-            t.save(dict(model=orig_model.state_dict(), opt=opt.state_dict(), epoch=epoch), best_checkpoint_path)
+        # Early stopping logic (maximize AUPR)
+        if val_aupr > (best_val_aupr + min_delta):
+          print(
+              f"  [+] Validation AUPR improved from {best_val_aupr:.2f}% to"
+              f" {val_aupr:.2f}%. Saving best model."
+          )
+          best_val_aupr = val_aupr
+          patience_counter = 0
+          t.save(
+              dict(
+                  model=orig_model.state_dict(),
+                  opt=opt.state_dict(),
+                  epoch=epoch,
+              ),
+              best_checkpoint_path,
+          )
         else:
-            patience_counter += 1
-            print(f"  [-] Validation BPD did not improve. Patience: {patience_counter}/{patience}")
-            if patience_counter >= patience:
-                print(f"\n[STOP] Early stopping triggered after {patience} epochs without improvement!")
-                break
+          patience_counter += 1
+          print(
+              f"  [-] Validation AUPR did not improve. Patience:"
+              f" {patience_counter}/{patience}"
+          )
+          if patience_counter >= patience:
+            print(
+                f"\n[STOP] Early stopping triggered after {patience} epochs"
+                " without improvement!"
+            )
+            break
         
         model.train()
 
