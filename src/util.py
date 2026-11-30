@@ -11,6 +11,58 @@ from torch.distributions import Normal
 from torch.optim.lr_scheduler import LambdaLR # pytorch's learning rate scheduler to schedule the lr using a user defined function
 from torch.utils.data import Dataset
 from torchvision.io import read_image # reads and converts image to tensor
+import numpy as np
+from sklearn.metrics import average_precision_score, roc_curve
+from PIL import Image
+
+
+def evaluate_dataset(bpd_maps, mask_paths):
+  """Computes global AUPR and FPR@95TPR using pre-upsampled 2D BPD maps (H, W)
+
+  and RGB masks where:
+    - (0, 0, 0)       = Ignore / Void
+    - (255, 255, 255) = Non-OOD (0)
+    - (255, 102, 0)   = OOD (1)
+  """
+  all_scores = []
+  all_labels = []
+
+  for bpd_map, mask_path in zip(bpd_maps, mask_paths):
+    # Ensure 2D numpy array of shape (720, 1280)
+    if hasattr(bpd_map, "detach"):
+      bpd_map = bpd_map.detach().cpu().numpy()
+    bpd_map = np.asarray(bpd_map)
+
+    # Load RGB mask: shape (720, 1280, 3)
+    rgb = np.array(Image.open(mask_path).convert("RGB"))
+
+    # Match exact RGB colors
+    is_non_ood = (
+        (rgb[:, :, 0] == 255) & (rgb[:, :, 1] == 255) & (rgb[:, :, 2] == 255)
+    )
+    is_ood = (rgb[:, :, 0] == 255) & (rgb[:, :, 1] == 102) & (rgb[:, :, 2] == 0)
+
+    # Exclude (0, 0, 0) black ignore pixels
+    valid_mask = is_non_ood | is_ood
+    labels = is_ood.astype(np.int32)
+
+    # Index 2D map directly with 2D boolean mask (returns 1D array of valid pixels)
+    all_scores.append(bpd_map[valid_mask])
+    all_labels.append(labels[valid_mask])
+
+  scores_flat = np.concatenate(all_scores)
+  labels_flat = np.concatenate(all_labels)
+
+  # Compute AUPR and FPR@95TPR
+  aupr = average_precision_score(labels_flat, scores_flat) * 100.0
+  fpr, tpr, thresholds = roc_curve(labels_flat, scores_flat, pos_label=1)
+  idx_95 = np.where(tpr >= 0.95)[0][0]
+
+  return {
+      "AUPR (%)": round(aupr, 2),
+      "FPR@95TPR (%)": round(fpr[idx_95] * 100.0, 2),
+      "Threshold@95TPR": float(thresholds[idx_95]),
+  }
 
 
 # def get_pretrained(): # returns pretrained model weights

@@ -6,3 +6,4 @@ dataset/
 *.pt
 .env
 logs/
+testing.ipynb

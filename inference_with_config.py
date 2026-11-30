@@ -6,10 +6,11 @@ from PIL import Image
 import os
 from dotenv import load_dotenv
 from pathlib import Path
+from src.util import evaluate_dataset
 
 load_dotenv()
 
-INFERENCE_OVER_A_SINGLE_IMAGE = True
+INFERENCE_OVER_A_SINGLE_IMAGE = False
 
 jet_config = dict(
     patch_size=1,
@@ -32,14 +33,17 @@ jet_config = dict(
     )
 )
 
-def inference_and_interpolation(JET_CHECKPOINT:str, SAMPLE_IMAGE:str, output_png:str):
+def inference_and_interpolation(JET_CHECKPOINT:str, SAMPLE_IMAGE:str, output_png:str, image_interpolate_factor = 2,
+                                feature_map_interpolate_factor = 2, anomaly_scores_interpolate_factor = 4):
     # 1. Unpack metrics, losses, and the structural patch geometry
         bpds, nlls, logits, logdets, out_shape = run_patch_inference(
             image_path=SAMPLE_IMAGE,
             jet_model_path=JET_CHECKPOINT,
             jet_config=jet_config,        # FIX: Pass your config here!
             patch_batch_size=512,
-            hf_token= os.getenv("HF_TOKEN") 
+            hf_token= os.getenv("HF_TOKEN"),
+            image_interpolate_factor = image_interpolate_factor,
+            feature_map_interpolate_factor = feature_map_interpolate_factor 
         )
         
         # 2. Reshape into the valid sliding-window grid (62x126)
@@ -58,7 +62,7 @@ def inference_and_interpolation(JET_CHECKPOINT:str, SAMPLE_IMAGE:str, output_png
         # Using align_corners=False prevents structural shifting artifacts at pixel edges
         native_heatmap_tensor = F.interpolate(
             padded_features, 
-            scale_factor=16, 
+            scale_factor= anomaly_scores_interpolate_factor, 
             mode="bilinear", 
             align_corners=False
         ).squeeze() # Shape is now exactly (1024, 2048)
@@ -93,34 +97,56 @@ def inference_and_interpolation(JET_CHECKPOINT:str, SAMPLE_IMAGE:str, output_png
         plt.savefig(output_png, bbox_inches="tight", dpi=300)
         plt.close()
         print(f"  - Successfully saved visualization heatmap array to: {output_png}")
+        
+        return heatmap_numpy
 
 if __name__ == "__main__":
-    # SAMPLE_IMAGE = "dataset/dataset_AnomalyTrack/images/validation0000.jpg"
-    SAMPLE_IMAGE = "dataset/cityscapes/leftImg8bit/test/berlin/berlin_000000_000019_leftImg8bit.png"
-    JET_CHECKPOINT = "src/jet_dino_100.pt"
+    SAMPLE_IMAGE = "dataset/dataset_AnomalyTrack/images/validation0000.jpg"
+    # SAMPLE_IMAGE = "dataset/cityscapes/leftImg8bit/test/berlin/berlin_000000_000019_leftImg8bit.png"
+    JET_CHECKPOINT = "src/jet_dino.pt"
     
-    sample_images = ["dataset/dataset_AnomalyTrack/images/validation0000.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0001.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0002.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0003.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0004.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0005.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0006.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0007.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0008.jpg",
-                     "dataset/dataset_AnomalyTrack/images/validation0009.jpg"]
+    # sample_images = ["dataset/dataset_AnomalyTrack/images/validation0000.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0001.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0002.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0003.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0004.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0005.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0006.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0007.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0008.jpg",
+    #                  "dataset/dataset_AnomalyTrack/images/validation0009.jpg"]
+    
+    img_dir = Path("dataset/dataset_AnomalyTrack/images")
+    sample_images = sorted(str(p) for p in img_dir.glob("validation*.jpg"))
+    
+    label_dir = Path("dataset/dataset_AnomalyTrack/labels_masks")
+    label_masks = sorted(str(p) for p in label_dir.glob("*_labels_semantic_color.png"))
     
     if INFERENCE_OVER_A_SINGLE_IMAGE:
         output_filename = f"{Path(SAMPLE_IMAGE).stem}_overlay.png"
-        inference_and_interpolation(JET_CHECKPOINT=JET_CHECKPOINT, 
+        score_map = inference_and_interpolation(JET_CHECKPOINT=JET_CHECKPOINT, 
                                     SAMPLE_IMAGE= SAMPLE_IMAGE,
-                                    output_png= output_filename)
+                                    output_png= output_filename,
+                                    image_interpolate_factor = 1,
+                                    feature_map_interpolate_factor = 1,
+                                    anomaly_scores_interpolate_factor = 16)
+        evaluation_metrics = evaluate_dataset(bpd_maps= [score_map], mask_paths= ["dataset/dataset_AnomalyTrack/labels_masks/validation0000_labels_semantic_color.png"])
+        print(evaluation_metrics)
+        
     else:
+        anomaly_score_maps = []
         for sample_image in sample_images:
             output_filename = f"{Path(sample_image).stem}_overlay.png"
-            inference_and_interpolation(JET_CHECKPOINT=JET_CHECKPOINT, 
+            score_map = inference_and_interpolation(JET_CHECKPOINT=JET_CHECKPOINT, 
                                         SAMPLE_IMAGE= sample_image,
-                                        output_png= output_filename)
+                                        output_png= output_filename,
+                                        image_interpolate_factor = 2,
+                                        feature_map_interpolate_factor = 2,
+                                        anomaly_scores_interpolate_factor = 4)
+            anomaly_score_maps.append(score_map)
+        
+        evaluation_metrics = evaluate_dataset(bpd_maps= anomaly_score_maps, mask_paths= label_masks)
+        print(evaluation_metrics)
 
     
 

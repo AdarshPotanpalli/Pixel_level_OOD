@@ -16,7 +16,9 @@ def run_patch_inference(
     jet_config: dict = {},
     dinov3_model_name: str = "facebook/dinov3-vits16-pretrain-lvd1689m",
     patch_batch_size: int = 512,
-    hf_token: str = None
+    hf_token: str = None,
+    image_interpolate_factor = 2,
+    feature_map_interpolate_factor = 2,
 ):
     """
     Runs dynamic pipeline inference on a single image without resizing:
@@ -65,14 +67,18 @@ def run_patch_inference(
     # Get original image dimensions dynamically
     orig_w, orig_h = image.size 
     img_tensor = image_transform(image).unsqueeze(0).to(device) # Shape: (1, 3, H, W)
+    
+    # NEW: Interpolate input image 2X -> (1, 3, 2H, 2W)
+    img_tensor = F.interpolate(img_tensor, scale_factor= image_interpolate_factor, mode="bilinear", align_corners=False)
+    _, _, scaled_h, scaled_w = img_tensor.shape
 
     # ==========================================
     # 3. Dynamic DINOv3 Feature Extraction (Half-Precision)
     # ==========================================
     patch_size = 16
     # Dynamically find the feature grid shape for whatever size image is fed in
-    h_patches = orig_h // patch_size
-    w_patches = orig_w // patch_size
+    h_patches = scaled_h // patch_size
+    w_patches = scaled_w // patch_size
 
     print(f"[INFO] Image shape: ({orig_h}x{orig_w}). Expected feature grid: ({h_patches}x{w_patches})")
     print("[INFO] Extracting DINOv3 ViT-S/16 feature map...")
@@ -93,6 +99,9 @@ def run_patch_inference(
     # ==========================================
     print("[INFO] Extracting overlapping 3x3 grids from feature map...")
     x_perm = spatial_features.permute(0, 3, 1, 2) # (B, D, H_patches, W_patches)
+    # NEW: Interpolate feature map 4X -> (B, D, 4*h_patches, 4*w_patches)
+    x_perm = F.interpolate(x_perm, scale_factor= feature_map_interpolate_factor, mode="bilinear", align_corners=False)
+    _, _, up_h, up_w = x_perm.shape
     
     # Extract overlapping 3x3 patch neighborhoods (Stride 1)
     patches = F.unfold(x_perm, kernel_size=3, stride=1)
@@ -141,8 +150,8 @@ def run_patch_inference(
     final_logdets = torch.cat(all_logdets, dim=0)
     final_bpds = torch.cat(all_bpds, dim=0)
     final_nlls = torch.cat(all_nlls, dim=0)
-    out_h = h_patches - 3 + 1
-    out_w = w_patches - 3 + 1
+    out_h = up_h - 3 + 1
+    out_w = up_w - 3 + 1
 
     # Calculate global structural statistics for this image
     mean_image_bpd = final_bpds.mean().item()
