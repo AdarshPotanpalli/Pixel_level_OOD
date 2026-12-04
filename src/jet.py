@@ -82,6 +82,8 @@ class Jet(nn.Module):
         block_width: int = 512, # number of hidden dimensions
         num_heads: int = 8, # number of attention heads in multi head self attention
         scale_factor: float = 2.0, # m
+        class_conditional: bool = False, # set True to enable class conditioning
+        num_classes: int = 19, # number of semantic classes (used when class_conditional=True)
         coupling_types: Tuple[str] = (
             "channels", "channels",
             "channels", "channels",
@@ -97,6 +99,8 @@ class Jet(nn.Module):
         self.patch_size = patch_size
         self.img_height, self.img_width = img_dims
         self.coupling_layers = coupling_layers
+        self.class_conditional = class_conditional
+        self.num_classes = num_classes if class_conditional else None
 
         coupling_types *= (coupling_layers // len(coupling_types) + 1) # coupling types for all 32 coupling layers (here its 35)
         self.coupling_types = coupling_types[:coupling_layers] # sliced 35 to 32
@@ -110,6 +114,7 @@ class Jet(nn.Module):
                     width=block_width,
                     num_heads=num_heads,
                     scale_factor=scale_factor,
+                    num_classes=self.num_classes,
                 )
                 for _ in range(coupling_layers)
             ]
@@ -162,7 +167,12 @@ class Jet(nn.Module):
             wp=self.patch_size,
         )
 
-    def forward(self, x: t.Tensor):
+    def forward(self, x: t.Tensor, y: Optional[t.Tensor] = None):
+        if self.class_conditional and y is None:
+            raise ValueError("Class labels `y` must be provided when `class_conditional=True`.")
+        if not self.class_conditional:
+            y = None
+
         x = self.patchify(x)
         logdet = t.zeros((x.shape[0], 1), device=x.device)
 
@@ -175,12 +185,17 @@ class Jet(nn.Module):
             channel_proj = self.channel_projections[channel_idx] if channel_idx >= 0 else None # gets the current layer's channel projection
             spatial_proj = self.spatial_projections[spatial_idx] if spatial_idx >= 0 else None # gets the current layer's spatial projection
 
-            x, layer_logdet = block(x, is_channel, channel_proj, spatial_proj) # a single coupling block
+            x, layer_logdet = block(x, is_channel, channel_proj, spatial_proj, y=y) # a single coupling block
             logdet += layer_logdet # we are accumulating the log determinant for each block
 
         return x, logdet # so the final transformed x after all coupling layers is basically z, logdet is the accumulated logdet: these 2 required for loss calculations
 
-    def inverse(self, x: t.Tensor):
+    def inverse(self, x: t.Tensor, y: Optional[t.Tensor] = None):
+        if self.class_conditional and y is None:
+            raise ValueError("Class labels `y` must be provided when `class_conditional=True`.")
+        if not self.class_conditional:
+            y = None
+
         logdet = t.zeros((x.shape[0], 1), device=x.device)
 
         for i in range(len(self.blocks) - 1, -1, -1):
@@ -193,7 +208,7 @@ class Jet(nn.Module):
             channel_proj = self.channel_projections[channel_idx] if channel_idx >= 0 else None
             spatial_proj = self.spatial_projections[spatial_idx] if spatial_idx >= 0 else None
 
-            x, layer_logdet = block.inverse(x, is_channel, channel_proj, spatial_proj) # inverse function built inside the Coupling module
+            x, layer_logdet = block.inverse(x, is_channel, channel_proj, spatial_proj, y=y) # inverse function built inside the Coupling module
             logdet += layer_logdet
 
         return self.unpatchify(x), logdet
@@ -208,6 +223,7 @@ class Coupling(nn.Module):
         width: int = 256,
         num_heads: int = 4,
         scale_factor: float = 2.0,
+        num_classes: Optional[int] = None,
     ):
         super().__init__()
         self.depth = depth
@@ -220,6 +236,7 @@ class Coupling(nn.Module):
             depth=depth,
             width=width,
             num_heads=num_heads,
+            num_classes=num_classes,
         )
 
     @autocast(enabled=False, device_type="cuda")
@@ -271,13 +288,14 @@ class Coupling(nn.Module):
         is_channel: bool,
         channel_proj: t.Tensor,
         spatial_proj: t.Tensor,
+        y: Optional[t.Tensor] = None,
     ) -> Tuple[t.Tensor, t.Tensor, t.Tensor, t.Tensor, t.Tensor]:
         if is_channel:
             x1, x2 = self._split_channels(x, channel_proj)
         else:
             x1, x2 = self._split_spatial(x, spatial_proj)
 
-        bias, raw_scale = self.dnn(x1) # the dnn contains the ViT block, which gives bias and raw scale
+        bias, raw_scale = self.dnn(x1, y=y) # the dnn contains the ViT block, which gives bias and raw scale
         scale = t.sigmoid(raw_scale) * self.scale_factor # applying sigmoid to raw scale and multiplying by 2
         logdet = t.nn.functional.logsigmoid(raw_scale) + t.log(
             t.tensor(self.scale_factor, device=x.device)
@@ -291,8 +309,9 @@ class Coupling(nn.Module):
         is_channel: bool,
         channel_proj: t.Tensor,
         spatial_proj: t.Tensor,
+        y: Optional[t.Tensor] = None,
     ) -> Tuple[t.Tensor, t.Tensor]:
-        x1, x2, bias, scale, logdet = self._setup(x, is_channel, channel_proj, spatial_proj)
+        x1, x2, bias, scale, logdet = self._setup(x, is_channel, channel_proj, spatial_proj, y=y)
         x2 = (x2 + bias) * scale # only second half of the input is transformed
 
         if is_channel:
@@ -308,8 +327,9 @@ class Coupling(nn.Module):
         is_channel: bool,
         channel_proj: t.Tensor,
         spatial_proj: t.Tensor,
+        y: Optional[t.Tensor] = None,
     ) -> Tuple[t.Tensor, t.Tensor]:
-        x1, x2, bias, scale, logdet = self._setup(x, is_channel, channel_proj, spatial_proj)
+        x1, x2, bias, scale, logdet = self._setup(x, is_channel, channel_proj, spatial_proj, y=y)
         x2 = (x2 / scale) - bias
 
         if is_channel:
@@ -328,6 +348,7 @@ class DNN(nn.Module):
         n_patches: int = 256,
         width: int = 256,
         num_heads: int = 4,
+        num_classes: Optional[int] = None,
     ):
         super().__init__()
         self.depth = depth
@@ -338,14 +359,20 @@ class DNN(nn.Module):
         self.pos_emb = nn.Parameter(t.empty(1, n_patches, width, dtype=t.float32))
         init.normal_(self.pos_emb, mean=0.0, std=1 / width ** 0.5)
 
+        self.class_emb = nn.Embedding(num_classes, width) if num_classes is not None else None
+        if self.class_emb is not None:
+            init.zeros_(self.class_emb.weight)
+
         self.encoder = Encoder(width, depth, num_heads=num_heads)
         self.final_proj = nn.Linear(width, out_dim)
 
         init.zeros_(self.final_proj.weight)
         init.zeros_(self.final_proj.bias)
 
-    def forward(self, x: t.Tensor):
+    def forward(self, x: t.Tensor, y: Optional[t.Tensor] = None):
         x = self.init_proj(x) + self.pos_emb # use linear projection to increase the dimensionality + add positional embeddings
+        if self.class_emb is not None and y is not None:
+            x = x + self.class_emb(y).unsqueeze(1) # broadcast class embedding (B, 1, width) across all n_patches tokens
         x = self.encoder(x) # apply transformer encoder
         x = self.final_proj(x) # reduce the dimensionality again to out_dim
         bias, scale = t.chunk(x, 2, dim=-1) # x into two parts each with dim (B, n_patches, out_dim/2)

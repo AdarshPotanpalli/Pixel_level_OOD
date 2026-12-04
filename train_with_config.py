@@ -3,12 +3,12 @@ import torch as t
 import argparse
 from pathlib import Path
 
-parser = argparse.ArgumentParser(description= "CLI configurations for JeT training")
+parser = argparse.ArgumentParser(description="CLI configurations for JeT training")
 parser.add_argument(
-        "--epochs", 
-        type=int, 
-        default=100, 
-        help="Number of training epochs"
+    "--epochs",
+    type=int,
+    default=100,
+    help="Number of training epochs",
 )
 parser.add_argument(
     "--block_depth",
@@ -28,6 +28,23 @@ parser.add_argument(
     default="",
     help="Experiment tag name appended to checkpoints & metric logs",
 )
+parser.add_argument(
+    "--class_conditional",
+    action="store_true",
+    help="Enable class-conditional density modeling in JeT",
+)
+parser.add_argument(
+    "--num_classes",
+    type=int,
+    default=19,
+    help="Number of semantic classes when --class_conditional is enabled",
+)
+parser.add_argument(
+    "--labels_path_train",
+    type=str,
+    default="dataset/cityscapes/gtFine_trainIds_16/train",
+    help="Directory containing (H/16, W/16) purity label masks (used when --class_conditional is set)",
+)
 
 args = parser.parse_args()
 
@@ -39,9 +56,11 @@ jet_config = dict(
     n_patches=9,
     coupling_layers=args.coupling_layers,
     block_depth=args.block_depth,
-    block_width=192, # default block width selected
-    num_heads=3, # default num heads selected
+    block_width=192,  # default block width selected
+    num_heads=3,  # default num heads selected
     scale_factor=2.0,
+    class_conditional=args.class_conditional,
+    num_classes=args.num_classes,
     coupling_types=(
         "channels", "channels",
         "channels", "channels",
@@ -51,14 +70,16 @@ jet_config = dict(
         "checkerboard", "checkerboard-inv",
         "vstripes", "vstripes-inv",
         "hstripes", "hstripes-inv",
-    )
+    ),
 )
 
 if __name__ == "__main__":
     val_dir = Path("dataset/dataset_AnomalyTrack")
+    labels_path = args.labels_path_train if args.class_conditional else None
+
     train(
         jet_config=jet_config,
-        image_batch_size=32, # so that we run unfold on a image_batch_size images at once
+        image_batch_size=32,  # so that we run unfold on image_batch_size images at once
         batch_size=512,
         accumulate_steps=16,
         device=device,
@@ -69,14 +90,14 @@ if __name__ == "__main__":
         weight_decay=1e-4,
         adam_betas=(0.9, 0.95),
         features_path_train="dataset/cityscapes/cityscapes_dinov3_vits_features/train",
-        # features_path_valid="dataset/dataset_AnomalyTrack/AnomalyTrack_dinov3_vits_features/images",
-        num_workers=2, # during debug set it to 1, else 2
-        patch_stride=3, # stride for getting 3X3 patch grid using unfold
-        checkpoint_path= f"jet_dino_{args.tag_name}.pt", # checkpoint path if all epochs are completed
-        best_checkpoint_path=f"best_jet_dino_{args.tag_name}.pt", # incase of early stopping, the best model out of last 5 epochs will be saved here
+        labels_path_train=labels_path,
+        num_workers=2,  # during debug set it to 1, else 2
+        patch_stride=3,  # stride for getting 3x3 patch grid using unfold
+        checkpoint_path=f"jet_dino_{args.tag_name}.pt",  # checkpoint path if all epochs are completed
+        best_checkpoint_path=f"best_jet_dino_{args.tag_name}.pt",  # best model saved during early stopping
         log_dir="logs",
-        patience=5, # early stopping patience
-        min_delta=0.05, # min increase in val_aupr to not increase the patience counter
-        metrics= f"metrics_{args.tag_name}",
-        val_dir = val_dir
+        patience=5,  # early stopping patience
+        min_delta=0.05,  # min increase in val_aupr to not increase the patience counter
+        metrics=f"metrics_{args.tag_name}",
+        val_dir=val_dir,
     )
