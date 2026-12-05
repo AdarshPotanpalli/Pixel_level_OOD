@@ -1,1 +1,1 @@
-from src.jet import Jet
+from src.jet import Jet, ClassMixtureJet

@@ -31,19 +31,19 @@ parser.add_argument(
 parser.add_argument(
     "--class_conditional",
     action="store_true",
-    help="Enable class-conditional density modeling in JeT",
+    help="Enable ClassMixtureJet (independent flow per metaclass)",
 )
 parser.add_argument(
     "--num_classes",
     type=int,
-    default=19,
-    help="Number of semantic classes when --class_conditional is enabled",
+    default=7,
+    help="Number of semantic metaclasses when --class_conditional is enabled (default: 7)",
 )
 parser.add_argument(
     "--labels_path_train",
     type=str,
-    default="dataset/cityscapes/gtFine_trainIds_16/train",
-    help="Directory containing (H/16, W/16) purity label masks (used when --class_conditional is set)",
+    default="dataset/cityscapes/gtFine_trainIds_metaclasses_16/train",
+    help="Directory containing (H/16, W/16) metaclass purity label masks (used when --class_conditional is set)",
 )
 
 args = parser.parse_args()

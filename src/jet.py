@@ -459,3 +459,58 @@ class MLP(nn.Module):
         x = self.gelu(x)
         x = self.dropout(x)
         return self.out_proj(x)
+
+
+class ClassMixtureJet(nn.Module):
+    """Mixture of `num_classes` independent JeT normalizing flows (one per semantic metaclass)."""
+
+    def __init__(
+        self,
+        num_classes: int = 7,
+        class_conditional: bool = True,
+        **jet_kwargs,
+    ):
+        super().__init__()
+        self.num_classes = num_classes
+        self.class_conditional = True
+
+        sub_kwargs = dict(jet_kwargs)
+        sub_kwargs["class_conditional"] = False
+        self.flows = nn.ModuleList([Jet(**sub_kwargs) for _ in range(num_classes)])
+
+    def forward(self, x: t.Tensor, y: t.Tensor):
+        if y is None:
+            raise ValueError("Class labels `y` must be provided to `ClassMixtureJet.forward`.")
+
+        B, H, W, C = x.shape
+        n_patches = H * W
+        logits_out = x.new_empty((B, n_patches, C))
+        logdet_out = x.new_empty((B, 1))
+
+        for c in range(self.num_classes):
+            mask = y == c
+            if mask.any():
+                logits_c, logdet_c = self.flows[c](x[mask])
+                logits_out[mask] = logits_c
+                logdet_out[mask] = logdet_c
+
+        return logits_out, logdet_out
+
+    def inverse(self, x: t.Tensor, y: t.Tensor):
+        if y is None:
+            raise ValueError("Class labels `y` must be provided to `ClassMixtureJet.inverse`.")
+
+        B, n_patches, C = x.shape
+        H = self.flows[0].img_height // self.flows[0].patch_size
+        W = self.flows[0].img_width // self.flows[0].patch_size
+        x_out = x.new_empty((B, H, W, C))
+        logdet_out = x.new_empty((B, 1))
+
+        for c in range(self.num_classes):
+            mask = y == c
+            if mask.any():
+                x_c, logdet_c = self.flows[c].inverse(x[mask])
+                x_out[mask] = x_c
+                logdet_out[mask] = logdet_c
+
+        return x_out, logdet_out

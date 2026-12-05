@@ -5,14 +5,14 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision import transforms
 from transformers import AutoModel
-from src import Jet
+from src import Jet, ClassMixtureJet
 from src.util import bits_per_dim_per_patch
 
 
 def _score_patch_batch(jet_model, x_batch: torch.Tensor, patch_dim_count: int):
     """Scores a batch of (B, 3, 3, C) patches using either unconditioned JeT
 
-    or 19-class conditional JeT marginalized via logsumexp.
+    or class-conditional ClassMixtureJet / JeT marginalized via logsumexp.
     """
     is_conditional = bool(getattr(jet_model, "class_conditional", False))
 
@@ -26,7 +26,7 @@ def _score_patch_batch(jet_model, x_batch: torch.Tensor, patch_dim_count: int):
             logdet_metric.reshape(-1),
         )
 
-    num_classes = int(getattr(jet_model, "num_classes", 19))
+    num_classes = int(getattr(jet_model, "num_classes", 7))
     B_curr, H_p, W_p, C_dim = x_batch.shape
     device = x_batch.device
 
@@ -84,7 +84,7 @@ def run_patch_inference(
     1. Extracts DINOv3 spatial features at native resolution.
     2. Dynamically calculates spatial grids to prevent distortion.
     3. Slices features into overlapping 3x3 patch grids.
-    4. Runs inference through JeT (unconditioned or class-conditional) in batches.
+    4. Runs inference through JeT (unconditioned or class-conditional mixture) in batches.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Using device: {device}")
@@ -99,11 +99,22 @@ def run_patch_inference(
     print("[INFO] Loading trained JeT model...")
     checkpoint = torch.load(jet_model_path, map_location=device)
     resolved_config = checkpoint.get("jet_config", jet_config) or jet_config
-    orig_jet_model = Jet(**resolved_config).to(device)
+    is_class_conditional = bool(
+        checkpoint.get("is_mixture", resolved_config.get("class_conditional", False))
+    )
+
+    if is_class_conditional:
+        orig_jet_model = ClassMixtureJet(**resolved_config).to(device)
+    else:
+        orig_jet_model = Jet(**resolved_config).to(device)
+
     orig_jet_model.load_state_dict(checkpoint["model"])
     orig_jet_model.eval()
 
-    print(f"[INFO] Class-conditional mode: {orig_jet_model.class_conditional}")
+    print(
+        f"[INFO] Class-conditional mode: {orig_jet_model.class_conditional}"
+        f" (num_classes={orig_jet_model.num_classes})"
+    )
 
     # Freeze weights
     for p in dino_model.parameters():

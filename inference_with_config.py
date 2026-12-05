@@ -14,7 +14,19 @@ parser = argparse.ArgumentParser(description="CLI configurations for JeT inferen
 parser.add_argument(
     "--class_conditional",
     action="store_true",
-    help="Enable class-conditional density modeling in JeT",
+    help="Enable ClassMixtureJet (independent flow per metaclass) inference",
+)
+parser.add_argument(
+    "--num_classes",
+    type=int,
+    default=7,
+    help="Number of semantic metaclasses when --class_conditional is enabled (default: 7)",
+)
+parser.add_argument(
+    "--checkpoint",
+    type=str,
+    default="best_jet_dino_7metaclasses.pt",
+    help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 
 args = parser.parse_args()
@@ -27,13 +39,13 @@ jet_config = dict(
     patch_size=1,
     patch_dim=384,
     n_patches=9,
-    coupling_layers=16,
-    block_depth=4,
+    coupling_layers=8,
+    block_depth=2,
     block_width=192,
     num_heads=3,
     scale_factor=2.0,
     class_conditional=args.class_conditional,
-    num_classes=19,
+    num_classes=args.num_classes,
     coupling_types=(
         "channels", "channels",
         "channels", "channels",
@@ -43,7 +55,7 @@ jet_config = dict(
         "checkerboard", "checkerboard-inv",
         "vstripes", "vstripes-inv",
         "hstripes", "hstripes-inv",
-    )
+    ),
 )
 
 
@@ -102,7 +114,7 @@ def inference_and_interpolation(
     plt.imshow(heatmap_numpy, cmap="jet", alpha=0.5)
 
     plt.colorbar(label="Bits Per Dimension (BPD Loss Score)")
-    mode_str = "Class-Conditional" if jet_config.get("class_conditional", False) else "Unconditioned"
+    mode_str = f"ClassMixtureJet ({args.num_classes} Metaclasses)" if args.class_conditional else "Unconditioned"
     plt.title(f"JeT ({mode_str}) Anomaly Prediction Distribution Heatmap")
     plt.axis("off")
 
@@ -115,7 +127,7 @@ def inference_and_interpolation(
 
 if __name__ == "__main__":
     SAMPLE_IMAGE = "dataset/dataset_AnomalyTrack/images/validation0000.jpg"
-    JET_CHECKPOINT = "src/best_jet_dino_30M_100epochs.pt"
+    JET_CHECKPOINT = args.checkpoint
 
     img_dir = Path("dataset/dataset_AnomalyTrack/images")
     sample_images = sorted(str(p) for p in img_dir.glob("validation*.jpg"))
@@ -148,8 +160,8 @@ if __name__ == "__main__":
                 SAMPLE_IMAGE=sample_image,
                 output_png=output_filename,
                 image_interpolate_factor=1,
-                feature_map_interpolate_factor=2,
-                anomaly_scores_interpolate_factor=8,
+                feature_map_interpolate_factor=1,
+                anomaly_scores_interpolate_factor=16,
             )
             anomaly_score_maps.append(score_map)
 

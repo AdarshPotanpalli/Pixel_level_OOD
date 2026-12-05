@@ -9,7 +9,7 @@ from torchvision.transforms import v2
 from tqdm import tqdm
 import time
 import torch.nn.functional as F
-from src import Jet
+from src import Jet, ClassMixtureJet
 from src.util import bits_per_dim
 from src.util import cosine_schedule
 from src.util import RawFeatureDataset
@@ -25,7 +25,7 @@ hf_token = os.getenv("HF_TOKEN")
 
 
 def train(
-    jet_config={},  # pass {"class_conditional": True, "num_classes": 19, ...} to enable class conditioning
+    jet_config={},  # pass {"class_conditional": True, "num_classes": 7, ...} to enable ClassMixtureJet
     image_batch_size=4,
     batch_size=64,
     accumulate_steps=16,  # number of mini batches accumulated before optimizer update, effective batch size = 64x16
@@ -36,7 +36,7 @@ def train(
     weight_decay=1e-4,  # AdamW weight decay
     adam_betas=(0.9, 0.95),  # coefficients of AdamW
     features_path_train="/mnt/wsl/l/train_features",  # feature maps train path
-    labels_path_train= "/mnt/wsl/l/train_labels", # labels path in cityscapes 19 classes, H/16 W/16
+    labels_path_train="/mnt/wsl/l/train_labels",  # labels path in cityscapes metaclasses (0..6, 255), H/16 W/16
     num_workers=2,
     patch_stride=3,
     device="cuda",
@@ -108,11 +108,24 @@ def train(
     val_images = sorted(str(p) for p in val_images_dir.glob("validation*.jpg"))
     val_masks = sorted(str(p) for p in val_masks_dir.glob("*_labels_semantic_color.png"))
 
-    print(f"[INFO] Creating JeT model (class_conditional={class_conditional})")
-    orig_model = Jet(**jet_config).to(device)
+    if class_conditional:
+        num_classes = int(jet_config.get("num_classes", 7))
+        print(f"[INFO] Creating ClassMixtureJet model ({num_classes} independent class flows)")
+        orig_model = ClassMixtureJet(**jet_config).to(device)
+    else:
+        print("[INFO] Creating unconditioned JeT model")
+        orig_model = Jet(**jet_config).to(device)
+
     print(f"# Params: {sum(p.numel() for p in orig_model.parameters() if p.requires_grad):,}")
 
-    model = orig_model if device == "cpu" else t.compile(orig_model)
+    if device == "cpu":
+        model = orig_model
+    elif class_conditional:
+        # dynamic=True avoids recompilation as per-class patch bucket sizes vary across batches
+        model = t.compile(orig_model, dynamic=True)
+    else:
+        model = t.compile(orig_model)
+
     dino_model = AutoModel.from_pretrained(dinov3_model_name, token=hf_token).to(device)
 
     print("[INFO] Configuring optimizer and lr scheduler")
@@ -239,6 +252,7 @@ def train(
                 opt=opt.state_dict(),
                 epoch=epoch,
                 jet_config=jet_config,
+                is_mixture=class_conditional,
             ),
             checkpoint_path,
         )
@@ -322,6 +336,7 @@ def train(
                     opt=opt.state_dict(),
                     epoch=epoch,
                     jet_config=jet_config,
+                    is_mixture=class_conditional,
                 ),
                 best_checkpoint_path,
             )
