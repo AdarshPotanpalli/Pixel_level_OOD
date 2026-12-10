@@ -31,7 +31,7 @@ parser.add_argument(
 parser.add_argument(
     "--checkpoint",
     type=str,
-    default="src/best_jet_dino_8M_10epochs_class_conditional.pt",
+    default="src/best_jet_dino_8M_10epochs.pt",
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 parser.add_argument(
@@ -199,6 +199,7 @@ def inference_and_interpolation(
 
 if __name__ == "__main__":
     SAMPLE_IMAGE = "dataset/dataset_AnomalyTrack/images/validation0000.jpg"
+    # SAMPLE_IMAGE = "dataset/cityscapes/leftImg8bit/test/berlin/berlin_000000_000019_leftImg8bit.png"
     JET_CHECKPOINT = args.checkpoint
 
     img_dir = Path("dataset/dataset_AnomalyTrack/images")

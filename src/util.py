@@ -129,19 +129,52 @@ def bits_per_dim_per_patch(logits, logdet, dim_count, pdf=None):
         pdf = Normal(0.0, 1.0)
 
     nll = -pdf.log_prob(logits)
-    nll = t.sum(nll, dim=tuple(range(1, nll.dim())))  # Sum across spatial/channel dims, keep batch dim
-    logdet = logdet.squeeze()
+    nll = t.sum(nll, dim=tuple(range(1, nll.dim())))  # (B,)
+    logdet = logdet.reshape(-1)  # safe even if B == 1
 
     bits = nll - logdet
     normalizer = t.log(t.tensor(2.0, device=nll.device)) * dim_count
 
-    # REMOVE .mean() so it returns 1D tensors of shape (B,)
     bpd = bits / normalizer
     nll_val = nll / normalizer
     logdet_val = logdet / normalizer
 
     return bpd, nll_val, logdet_val
 
+def class_conditional_prior_bpd_and_contrast(
+    logits,
+    logdet,
+    y_true,
+    dim_count,
+    prior_means,
+    prior_log_stds,
+    lambda_contrast=0.1,
+    tau=0.05,
+):
+    """Evaluates single-pass z (B, P, D) against all C learned class Gaussians N(mu_c, sigma_c^2).
+    Zero extra transformer forward passes: computes both exact class-conditional BPD
+    and cross-class contrastive loss directly in latent space.
+    """
+    B = logits.shape[0]
+    normalizer = t.log(t.tensor(2.0, device=logits.device)) * dim_count
+
+    # logits: (B, P, D) -> (B, 1, P, D); priors: (1, C, P, D)
+    stds = t.exp(prior_log_stds.clamp(-5.0, 3.0))
+    prior_pdf = Normal(prior_means.unsqueeze(0), stds.unsqueeze(0))
+
+    # Per-class latent NLL in bits/dim: shape (B, C)
+    nll_all = -prior_pdf.log_prob(logits.unsqueeze(1)).sum(dim=(2, 3)) / normalizer
+
+    batch_idx = t.arange(B, device=logits.device)
+    nll_true = nll_all[batch_idx, y_true]
+    logdet_val = logdet.reshape(-1) / normalizer
+    bpd_true = nll_true - logdet_val
+
+    # Contrastive cross-entropy in latent space: pull z toward N(mu_y, sigma_y^2), push away from c != y
+    contrast_loss = F.cross_entropy(-nll_all / tau, y_true)
+    total_loss = bpd_true.mean() + lambda_contrast * contrast_loss
+
+    return total_loss, bpd_true.mean(), nll_true.mean(), logdet_val.mean(), contrast_loss   
 
 # ================ Dataset for full feature maps =========================
 

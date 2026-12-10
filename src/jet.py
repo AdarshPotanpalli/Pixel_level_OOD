@@ -103,6 +103,18 @@ class Jet(nn.Module):
         self.class_conditional = class_conditional
         self.num_classes = num_classes if class_conditional else None
 
+        # Learnable class-conditional Gaussian prior p(z | y) = N(mu_y, sigma_y^2)
+        if self.class_conditional:
+            prior_means = t.empty(num_classes, n_patches, patch_dim, dtype=t.float32)
+            init.normal_(prior_means, mean=0.0, std=0.5)
+            self.prior_means = nn.Parameter(prior_means)
+            self.prior_log_stds = nn.Parameter(
+                t.zeros(num_classes, n_patches, patch_dim, dtype=t.float32)
+            )
+        else:
+            self.register_parameter("prior_means", None)
+            self.register_parameter("prior_log_stds", None)
+
         coupling_types *= (coupling_layers // len(coupling_types) + 1) # coupling types for all 32 coupling layers (here its 35)
         self.coupling_types = coupling_types[:coupling_layers] # sliced 35 to 32
 

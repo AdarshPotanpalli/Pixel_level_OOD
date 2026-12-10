@@ -7,6 +7,7 @@ from torchvision import transforms
 from transformers import AutoModel
 from src import Jet, ClassMixtureJet
 from src.util import bits_per_dim_per_patch
+from torch.distributions import Normal
 
 
 def _score_patch_batch(jet_model, x_batch: torch.Tensor, patch_dim_count: int):
@@ -44,8 +45,19 @@ def _score_patch_batch(jet_model, x_batch: torch.Tensor, patch_dim_count: int):
     )
 
     logits_rep, logdet_rep = jet_model(x_rep, y=y_rep)
+
+    prior_means = getattr(jet_model, "prior_means", None)
+    prior_log_stds = getattr(jet_model, "prior_log_stds", None)
+    if prior_means is not None and prior_log_stds is not None:
+        prior_pdf = Normal(
+            prior_means[y_rep],
+            torch.exp(prior_log_stds[y_rep].clamp(-5.0, 3.0)),
+        )
+    else:
+        prior_pdf = None
+
     bpd_all, nll_all, logdet_all = bits_per_dim_per_patch(
-        logits_rep, logdet_rep, patch_dim_count
+        logits_rep, logdet_rep, patch_dim_count, pdf=prior_pdf
     )
 
     bpd_all = bpd_all.view(B_curr, num_classes)

@@ -1,8 +1,10 @@
 import os
 import json
+import math
 import fire
 import numpy as np
 import torch as t
+from torch.distributions import Normal
 from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader
 from torchvision.transforms import v2
@@ -10,7 +12,7 @@ from tqdm import tqdm
 import time
 import torch.nn.functional as F
 from src import Jet, ClassMixtureJet
-from src.util import bits_per_dim
+from src.util import bits_per_dim, bits_per_dim_per_patch
 from src.util import cosine_schedule
 from src.util import RawFeatureDataset
 from transformers import AutoModel
@@ -18,7 +20,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 from PIL import Image
 from src.inference import run_patch_inference_without_logs
-from src.util import evaluate_dataset
+from src.util import evaluate_dataset, class_conditional_prior_bpd_and_contrast
 
 load_dotenv()
 hf_token = os.getenv("HF_TOKEN")
@@ -52,6 +54,8 @@ def train(
     feature_map_interpolate_factor=1,
     anomaly_scores_interpolate_factor=16,
     ignore_index=255,
+    lambda_contrast: float = 0.1,
+    contrast_tau: float = 0.05,
 ):
     t.set_float32_matmul_precision("medium")
     val_dir = Path(val_dir)
@@ -66,7 +70,7 @@ def train(
     if not os.path.exists(csv_log_path):
         with open(csv_log_path, "w") as f:
             f.write(
-                "epoch,train_bpd,train_nll,train_logdet,val_aupr,val_fpr95tpr,lr\n"
+                "epoch,train_bpd,train_nll,train_logdet,train_contrast,val_aupr,val_fpr95tpr,lr\n"
             )
 
     metrics_history = []
@@ -115,7 +119,10 @@ def train(
         orig_model = ClassMixtureJet(**jet_config).to(device)
     elif class_conditional:
         num_classes = int(jet_config.get("num_classes", 19))
-        print(f"[INFO] Creating class-conditional JeT model ({num_classes} class embeddings)")
+        print(
+            f"[INFO] Creating class-conditional JeT model ({num_classes} classes, "
+            f"GMM prior + contrastive loss lambda={lambda_contrast}, tau={contrast_tau})"
+        )
         orig_model = Jet(**jet_config).to(device)
     else:
         print("[INFO] Creating unconditioned JeT model")
@@ -156,9 +163,11 @@ def train(
         pbar = tqdm(total=total_steps // epochs, desc=f"Epoch {epoch+1}/{epochs}")
 
         steps = 0
-        log_bpd, log_nll, log_logdet = 0.0, 0.0, 0.0
+        log_bpd, log_nll, log_logdet, log_contrast = 0.0, 0.0, 0.0, 0.0
 
-        epoch_train_bpd, epoch_train_nll, epoch_train_logdet = 0.0, 0.0, 0.0
+        epoch_train_bpd, epoch_train_nll, epoch_train_logdet, epoch_train_contrast = (
+            0.0, 0.0, 0.0, 0.0
+        )
         total_train_updates = 0
 
         for batch in dataloader:
@@ -213,15 +222,33 @@ def train(
                 x = patches[i : i + batch_size]
                 y = patch_labels[i : i + batch_size] if class_conditional else None
 
+                # Single 1x forward pass (identical speed & VRAM to unconditioned Jet)
                 logits, logdet = model(x, y=y)
-                bpd, nll, logdet = bits_per_dim(logits, logdet, patch_dim_count)
 
-                bpd_scaled = bpd / accumulate_steps
-                bpd_scaled.backward()
+                if class_conditional and not is_mixture:
+                    loss, bpd, nll, logdet, contrast_loss = (
+                        class_conditional_prior_bpd_and_contrast(
+                            logits,
+                            logdet,
+                            y,
+                            patch_dim_count,
+                            orig_model.prior_means,
+                            orig_model.prior_log_stds,
+                            lambda_contrast=lambda_contrast,
+                            tau=contrast_tau,
+                        )
+                    )
+                else:
+                    bpd, nll, logdet = bits_per_dim(logits, logdet, patch_dim_count)
+                    contrast_loss = t.zeros_like(bpd)
+                    loss = bpd
+
+                (loss / accumulate_steps).backward()
 
                 log_bpd += bpd.detach().cpu().item() / accumulate_steps
                 log_nll += nll.detach().cpu().item() / accumulate_steps
                 log_logdet += logdet.detach().cpu().item() / accumulate_steps
+                log_contrast += contrast_loss.detach().cpu().item() / accumulate_steps
 
                 steps += 1
                 if steps % accumulate_steps == 0:
@@ -233,23 +260,31 @@ def train(
                     epoch_train_bpd += log_bpd
                     epoch_train_nll += log_nll
                     epoch_train_logdet += log_logdet
+                    epoch_train_contrast += log_contrast
                     total_train_updates += 1
 
                     pbar.update(1)
                     lr = scheduler.get_last_lr()[0]
                     pbar.set_postfix(
-                        dict(bpd=log_bpd, nll=log_nll, logdet=log_logdet, gn=gn, lr=lr)
+                        dict(
+                            bpd=log_bpd,
+                            nll=log_nll,
+                            logdet=log_logdet,
+                            cl=log_contrast,
+                            gn=gn,
+                            lr=lr,
+                        )
                     )
 
-                    log_bpd, log_nll, log_logdet = 0.0, 0.0, 0.0
+                    log_bpd, log_nll, log_logdet, log_contrast = 0.0, 0.0, 0.0, 0.0
 
         train_bpd = epoch_train_bpd / max(1, total_train_updates)
         train_nll = epoch_train_nll / max(1, total_train_updates)
         train_logdet = epoch_train_logdet / max(1, total_train_updates)
+        train_contrast = epoch_train_contrast / max(1, total_train_updates)
 
         pbar.close()
 
-        # Save Checkpoint
         orig_model.eval()
         t.save(
             dict(
@@ -298,14 +333,6 @@ def train(
             f" {val_fpr95:.2f}%"
         )
 
-        print(
-            f"Epoch {epoch+1} Validation Metrics - aupr: {val_aupr:.4f}, fpr95tpr:"
-            f" {val_fpr95:.4f}"
-        )
-
-        # -------------------------------------------------------------
-        # Log validation metrics & execute early stopping
-        # -------------------------------------------------------------
         curr_lr = scheduler.get_last_lr()[0]
 
         log_entry = {
@@ -313,6 +340,7 @@ def train(
             "train_bpd": train_bpd,
             "train_nll": train_nll,
             "train_logdet": train_logdet,
+            "train_contrast": train_contrast,
             "val_aupr": val_aupr,
             "val_fpr95tpr": val_fpr95,
             "lr": curr_lr,
@@ -322,7 +350,7 @@ def train(
         with open(csv_log_path, "a") as f:
             f.write(
                 f"{epoch+1},{train_bpd:.6f},{train_nll:.6f},{train_logdet:.6f},"
-                f"{val_aupr:.4f},{val_fpr95:.4f},{curr_lr:.8f}\n"
+                f"{train_contrast:.6f},{val_aupr:.4f},{val_fpr95:.4f},{curr_lr:.8f}\n"
             )
 
         with open(json_log_path, "w") as f:

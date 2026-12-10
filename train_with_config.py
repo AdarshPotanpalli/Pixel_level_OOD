@@ -41,13 +41,13 @@ parser.add_argument(
 parser.add_argument(
     "--num_classes",
     type=int,
-    default=None,
-    help="Number of semantic classes (defaults to 7 for --class_mixture_jet, 19 for --class_conditional)",
+    default=7,
+    help="Number of semantic classes (defaults to 7 for --class_conditional)",
 )
 parser.add_argument(
     "--labels_path_train",
     type=str,
-    default=None,
+    default="dataset/cityscapes/gtFine_trainIds_metaclasses_16/train",
     help="Directory containing (H/16, W/16) purity label masks",
 )
 
@@ -59,15 +59,13 @@ is_conditional = args.class_conditional or is_mixture
 if args.num_classes is not None:
     num_classes = args.num_classes
 else:
-    num_classes = 7 if is_mixture else 19
+    num_classes = 7
 
 if args.labels_path_train is not None:
     labels_path_train = args.labels_path_train
 else:
     labels_path_train = (
         "dataset/cityscapes/gtFine_trainIds_metaclasses_16/train"
-        if is_mixture
-        else "dataset/cityscapes/gtFine_trainIds_16/train"
     )
 
 device = "cuda" if t.cuda.is_available() else "cpu"
