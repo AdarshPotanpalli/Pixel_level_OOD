@@ -1,6 +1,7 @@
 from src.inference import run_patch_inference
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
+from matplotlib.colors import TwoSlopeNorm
 import numpy as np
 from PIL import Image
 import os
@@ -14,19 +15,30 @@ parser = argparse.ArgumentParser(description="CLI configurations for JeT inferen
 parser.add_argument(
     "--class_conditional",
     action="store_true",
+    help="Enable class-conditional embedding in single-backbone JeT inference",
+)
+parser.add_argument(
+    "--class_mixture_jet",
+    action="store_true",
     help="Enable ClassMixtureJet (independent flow per metaclass) inference",
 )
 parser.add_argument(
     "--num_classes",
     type=int,
-    default=7,
-    help="Number of semantic metaclasses when --class_conditional is enabled (default: 7)",
+    default=None,
+    help="Number of semantic classes (defaults to 7 for --class_mixture_jet, 19 for --class_conditional)",
 )
 parser.add_argument(
     "--checkpoint",
     type=str,
-    default="best_jet_dino_7metaclasses.pt",
+    default="src/best_jet_dino_8M_10epochs_class_conditional.pt",
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
+)
+parser.add_argument(
+    "--threshold",
+    type=float,
+    default=None,
+    help="BPD threshold above which heatmap regions are drawn (defaults to dataset Threshold@95TPR if omitted)",
 )
 
 args = parser.parse_args()
@@ -34,6 +46,10 @@ args = parser.parse_args()
 load_dotenv()
 
 INFERENCE_OVER_A_SINGLE_IMAGE = False
+
+is_mixture = args.class_mixture_jet
+is_conditional = args.class_conditional or is_mixture
+num_classes = args.num_classes if args.num_classes is not None else (7 if is_mixture else 19)
 
 jet_config = dict(
     patch_size=1,
@@ -44,8 +60,9 @@ jet_config = dict(
     block_width=192,
     num_heads=3,
     scale_factor=2.0,
-    class_conditional=args.class_conditional,
-    num_classes=args.num_classes,
+    class_conditional=is_conditional,
+    is_mixture=is_mixture,
+    num_classes=num_classes,
     coupling_types=(
         "channels", "channels",
         "channels", "channels",
@@ -59,16 +76,14 @@ jet_config = dict(
 )
 
 
-def inference_and_interpolation(
+def compute_bpd_score_map(
     JET_CHECKPOINT: str,
     SAMPLE_IMAGE: str,
-    output_png: str,
     image_interpolate_factor=2,
     feature_map_interpolate_factor=2,
     anomaly_scores_interpolate_factor=4,
     patch_batch_size=256,
 ):
-    # 1. Unpack metrics, losses, and the structural patch geometry
     bpds, nlls, logits, logdets, out_shape = run_patch_inference(
         image_path=SAMPLE_IMAGE,
         jet_model_path=JET_CHECKPOINT,
@@ -79,17 +94,14 @@ def inference_and_interpolation(
         feature_map_interpolate_factor=feature_map_interpolate_factor,
     )
 
-    # 2. Reshape into the valid sliding-window grid (e.g., 62x126)
     spatial_bpd_map = bpds.reshape(out_shape)
 
-    # 3. Add Padding to restore the clipped boundaries (e.g., 62x126 -> 64x128)
     padded_features = F.pad(
         spatial_bpd_map.unsqueeze(0).unsqueeze(0),
         pad=(1, 1, 1, 1),
         mode="replicate",
     )
 
-    # 4. Interpolate up to the original native image size
     native_heatmap_tensor = F.interpolate(
         padded_features,
         scale_factor=anomaly_scores_interpolate_factor,
@@ -104,23 +116,83 @@ def inference_and_interpolation(
     print(f"  - Restored DINO Grid:     {list(padded_features.shape[-2:])}")
     print(f"  - Final Heatmap Matrix:   {heatmap_numpy.shape}")
 
-    # ==========================================
-    # 5. Draw and Save the Visualization Heatmap
-    # ==========================================
+    return heatmap_numpy
+
+
+def save_thresholded_heatmap(
+    SAMPLE_IMAGE: str,
+    heatmap_numpy: np.ndarray,
+    output_png: str,
+    threshold: float,
+    global_vmax: float = None,
+):
     orig_img = Image.open(SAMPLE_IMAGE).convert("RGB")
+
+    masked_heatmap = np.ma.masked_less_equal(heatmap_numpy, threshold)
+
+    cmap = plt.get_cmap("jet").copy()
+    cmap.set_bad(alpha=0.0)
+
+    vmax = float(global_vmax) if global_vmax is not None else float(heatmap_numpy.max())
+    if vmax <= threshold:
+        vmax = threshold + 1e-4
+    vmin = min(float(heatmap_numpy.min()), threshold - 1e-4)
+
+    norm = TwoSlopeNorm(vmin=vmin, vcenter=threshold, vmax=vmax)
 
     plt.figure(figsize=(15, 7))
     plt.imshow(orig_img)
-    plt.imshow(heatmap_numpy, cmap="jet", alpha=0.5)
+    im = plt.imshow(
+        masked_heatmap,
+        cmap=cmap,
+        norm=norm,
+        alpha=0.65,
+    )
 
-    plt.colorbar(label="Bits Per Dimension (BPD Loss Score)")
-    mode_str = f"ClassMixtureJet ({args.num_classes} Metaclasses)" if args.class_conditional else "Unconditioned"
-    plt.title(f"JeT ({mode_str}) Anomaly Prediction Distribution Heatmap")
+    cbar = plt.colorbar(im, label=f"Bits Per Dimension (Yellow = Threshold {threshold:.4f})")
+    cbar.ax.axhline(threshold, color="black", linewidth=1.5, linestyle="--")
+
+    if is_mixture:
+        mode_str = f"ClassMixtureJet ({num_classes} Metaclasses)"
+    elif is_conditional:
+        mode_str = f"Class-Conditional JeT ({num_classes} Classes)"
+    else:
+        mode_str = "Unconditioned JeT"
+
+    plt.title(f"{mode_str} Anomaly Regions Beyond Threshold ({threshold:.4f})")
     plt.axis("off")
 
     plt.savefig(output_png, bbox_inches="tight", dpi=300)
     plt.close()
-    print(f"  - Successfully saved visualization heatmap array to: {output_png}")
+    print(f"  - Successfully saved thresholded heatmap to: {output_png}")
+
+
+def inference_and_interpolation(
+    JET_CHECKPOINT: str,
+    SAMPLE_IMAGE: str,
+    output_png: str,
+    threshold: float = None,
+    image_interpolate_factor=2,
+    feature_map_interpolate_factor=2,
+    anomaly_scores_interpolate_factor=4,
+    patch_batch_size=256,
+):
+    heatmap_numpy = compute_bpd_score_map(
+        JET_CHECKPOINT=JET_CHECKPOINT,
+        SAMPLE_IMAGE=SAMPLE_IMAGE,
+        image_interpolate_factor=image_interpolate_factor,
+        feature_map_interpolate_factor=feature_map_interpolate_factor,
+        anomaly_scores_interpolate_factor=anomaly_scores_interpolate_factor,
+        patch_batch_size=patch_batch_size,
+    )
+
+    active_threshold = float(np.percentile(heatmap_numpy, 95)) if threshold is None else threshold
+    save_thresholded_heatmap(
+        SAMPLE_IMAGE=SAMPLE_IMAGE,
+        heatmap_numpy=heatmap_numpy,
+        output_png=output_png,
+        threshold=active_threshold,
+    )
 
     return heatmap_numpy
 
@@ -141,6 +213,7 @@ if __name__ == "__main__":
             JET_CHECKPOINT=JET_CHECKPOINT,
             SAMPLE_IMAGE=SAMPLE_IMAGE,
             output_png=output_filename,
+            threshold=args.threshold,
             image_interpolate_factor=1,
             feature_map_interpolate_factor=1,
             anomaly_scores_interpolate_factor=16,
@@ -154,11 +227,9 @@ if __name__ == "__main__":
     else:
         anomaly_score_maps = []
         for sample_image in sample_images:
-            output_filename = f"{Path(sample_image).stem}_overlay.png"
-            score_map = inference_and_interpolation(
+            score_map = compute_bpd_score_map(
                 JET_CHECKPOINT=JET_CHECKPOINT,
                 SAMPLE_IMAGE=sample_image,
-                output_png=output_filename,
                 image_interpolate_factor=1,
                 feature_map_interpolate_factor=1,
                 anomaly_scores_interpolate_factor=16,
@@ -170,3 +241,20 @@ if __name__ == "__main__":
             mask_paths=label_masks,
         )
         print(evaluation_metrics)
+
+        plot_threshold = (
+            args.threshold
+            if args.threshold is not None
+            else evaluation_metrics["Threshold@95TPR"]
+        )
+        global_vmax = float(np.percentile(np.concatenate([m.ravel() for m in anomaly_score_maps]), 99.9))
+
+        for sample_image, score_map in zip(sample_images, anomaly_score_maps):
+            output_filename = f"{Path(sample_image).stem}_overlay.png"
+            save_thresholded_heatmap(
+                SAMPLE_IMAGE=sample_image,
+                heatmap_numpy=score_map,
+                output_png=output_filename,
+                threshold=plot_threshold,
+                global_vmax=global_vmax,
+            )

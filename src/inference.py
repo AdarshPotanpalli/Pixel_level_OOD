@@ -99,20 +99,26 @@ def run_patch_inference(
     print("[INFO] Loading trained JeT model...")
     checkpoint = torch.load(jet_model_path, map_location=device)
     resolved_config = checkpoint.get("jet_config", jet_config) or jet_config
-    is_class_conditional = bool(
-        checkpoint.get("is_mixture", resolved_config.get("class_conditional", False))
+    is_mixture = bool(
+        checkpoint.get("is_mixture", resolved_config.get("is_mixture", False))
     )
+    is_class_conditional = bool(
+        checkpoint.get("class_conditional", resolved_config.get("class_conditional", False))
+    ) or is_mixture
 
-    if is_class_conditional:
+    if is_mixture:
         orig_jet_model = ClassMixtureJet(**resolved_config).to(device)
+        arch_name = "ClassMixtureJet"
     else:
+        resolved_config = dict(resolved_config, class_conditional=is_class_conditional)
         orig_jet_model = Jet(**resolved_config).to(device)
+        arch_name = "Class-Conditional JeT" if is_class_conditional else "Unconditioned JeT"
 
     orig_jet_model.load_state_dict(checkpoint["model"])
     orig_jet_model.eval()
 
     print(
-        f"[INFO] Class-conditional mode: {orig_jet_model.class_conditional}"
+        f"[INFO] Architecture: {arch_name} | class_conditional={orig_jet_model.class_conditional}"
         f" (num_classes={orig_jet_model.num_classes})"
     )
 

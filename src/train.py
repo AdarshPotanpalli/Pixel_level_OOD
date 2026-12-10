@@ -25,7 +25,7 @@ hf_token = os.getenv("HF_TOKEN")
 
 
 def train(
-    jet_config={},  # pass {"class_conditional": True, "num_classes": 7, ...} to enable ClassMixtureJet
+    jet_config={},  # supports unconditioned Jet, class-conditional Jet, and ClassMixtureJet (is_mixture=True)
     image_batch_size=4,
     batch_size=64,
     accumulate_steps=16,  # number of mini batches accumulated before optimizer update, effective batch size = 64x16
@@ -36,7 +36,7 @@ def train(
     weight_decay=1e-4,  # AdamW weight decay
     adam_betas=(0.9, 0.95),  # coefficients of AdamW
     features_path_train="/mnt/wsl/l/train_features",  # feature maps train path
-    labels_path_train="/mnt/wsl/l/train_labels",  # labels path in cityscapes metaclasses (0..6, 255), H/16 W/16
+    labels_path_train="/mnt/wsl/l/train_labels",  # labels path in cityscapes trainIds/metaclasses (0..C-1, 255), H/16 W/16
     num_workers=2,
     patch_stride=3,
     device="cuda",
@@ -55,7 +55,8 @@ def train(
 ):
     t.set_float32_matmul_precision("medium")
     val_dir = Path(val_dir)
-    class_conditional = bool(jet_config.get("class_conditional", False))
+    is_mixture = bool(jet_config.get("is_mixture", False))
+    class_conditional = bool(jet_config.get("class_conditional", False)) or is_mixture
 
     # Setup logging directory and file paths
     os.makedirs(log_dir, exist_ok=True)
@@ -85,7 +86,7 @@ def train(
     else:
         if class_conditional:
             raise ValueError(
-                "class_conditional=True requires RawFeatureDataset to return (feature_map, label_map)."
+                "class_conditional=True / is_mixture=True requires RawFeatureDataset to return (feature_map, label_map)."
             )
         sample_shape = first_item.shape
 
@@ -108,10 +109,14 @@ def train(
     val_images = sorted(str(p) for p in val_images_dir.glob("validation*.jpg"))
     val_masks = sorted(str(p) for p in val_masks_dir.glob("*_labels_semantic_color.png"))
 
-    if class_conditional:
+    if is_mixture:
         num_classes = int(jet_config.get("num_classes", 7))
         print(f"[INFO] Creating ClassMixtureJet model ({num_classes} independent class flows)")
         orig_model = ClassMixtureJet(**jet_config).to(device)
+    elif class_conditional:
+        num_classes = int(jet_config.get("num_classes", 19))
+        print(f"[INFO] Creating class-conditional JeT model ({num_classes} class embeddings)")
+        orig_model = Jet(**jet_config).to(device)
     else:
         print("[INFO] Creating unconditioned JeT model")
         orig_model = Jet(**jet_config).to(device)
@@ -120,7 +125,7 @@ def train(
 
     if device == "cpu":
         model = orig_model
-    elif class_conditional:
+    elif is_mixture:
         # dynamic=True avoids recompilation as per-class patch bucket sizes vary across batches
         model = t.compile(orig_model, dynamic=True)
     else:
@@ -245,14 +250,15 @@ def train(
         pbar.close()
 
         # Save Checkpoint
-        model.eval()
+        orig_model.eval()
         t.save(
             dict(
                 model=orig_model.state_dict(),
                 opt=opt.state_dict(),
                 epoch=epoch,
                 jet_config=jet_config,
-                is_mixture=class_conditional,
+                class_conditional=class_conditional,
+                is_mixture=is_mixture,
             ),
             checkpoint_path,
         )
@@ -262,7 +268,7 @@ def train(
         for img_path in tqdm(val_images, desc="validation"):
             val_bpds, _, _, _, out_shape = run_patch_inference_without_logs(
                 dino_model=dino_model,
-                orig_jet_model=model,
+                orig_jet_model=orig_model,
                 image_path=img_path,
                 image_interpolate_factor=image_interpolate_factor,
                 feature_map_interpolate_factor=feature_map_interpolate_factor,
@@ -336,7 +342,8 @@ def train(
                     opt=opt.state_dict(),
                     epoch=epoch,
                     jet_config=jet_config,
-                    is_mixture=class_conditional,
+                    class_conditional=class_conditional,
+                    is_mixture=is_mixture,
                 ),
                 best_checkpoint_path,
             )

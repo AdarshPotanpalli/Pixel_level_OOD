@@ -84,6 +84,7 @@ class Jet(nn.Module):
         scale_factor: float = 2.0, # m
         class_conditional: bool = False, # set True to enable class conditioning
         num_classes: int = 19, # number of semantic classes (used when class_conditional=True)
+        is_mixture: bool = False,
         coupling_types: Tuple[str] = (
             "channels", "channels",
             "channels", "channels",
