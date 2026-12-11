@@ -39,6 +39,11 @@ parser.add_argument(
     help="Enable ClassMixtureJet (independent flow per metaclass)",
 )
 parser.add_argument(
+    "--weighted_attention",
+    action="store_true",
+    help="Enable 2D spatial Gaussian weighted attention on the final coupling layer",
+)
+parser.add_argument(
     "--num_classes",
     type=int,
     default=7,
@@ -81,6 +86,7 @@ jet_config = dict(
     scale_factor=2.0,
     class_conditional=is_conditional,
     is_mixture=is_mixture,
+    weighted_attention=args.weighted_attention,
     num_classes=num_classes,
     coupling_types=(
         "channels", "channels",
@@ -100,6 +106,7 @@ if __name__ == "__main__":
 
     train(
         jet_config=jet_config,
+        weighted_attention=args.weighted_attention,
         image_batch_size=32,
         batch_size=512,
         accumulate_steps=16,

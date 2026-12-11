@@ -28,6 +28,7 @@ hf_token = os.getenv("HF_TOKEN")
 
 def train(
     jet_config={},  # supports unconditioned Jet, class-conditional Jet, and ClassMixtureJet (is_mixture=True)
+    weighted_attention: bool = False,
     image_batch_size=4,
     batch_size=64,
     accumulate_steps=16,  # number of mini batches accumulated before optimizer update, effective batch size = 64x16
@@ -59,8 +60,14 @@ def train(
 ):
     t.set_float32_matmul_precision("medium")
     val_dir = Path(val_dir)
-    is_mixture = bool(jet_config.get("is_mixture", False))
-    class_conditional = bool(jet_config.get("class_conditional", False)) or is_mixture
+    resolved_jet_config = dict(jet_config)
+    if "weighted_attention" not in resolved_jet_config:
+        resolved_jet_config["weighted_attention"] = bool(weighted_attention)
+    else:
+        resolved_jet_config["weighted_attention"] = bool(resolved_jet_config["weighted_attention"])
+
+    is_mixture = bool(resolved_jet_config.get("is_mixture", False))
+    class_conditional = bool(resolved_jet_config.get("class_conditional", False)) or is_mixture
 
     # Setup logging directory and file paths
     os.makedirs(log_dir, exist_ok=True)
@@ -114,19 +121,19 @@ def train(
     val_masks = sorted(str(p) for p in val_masks_dir.glob("*_labels_semantic_color.png"))
 
     if is_mixture:
-        num_classes = int(jet_config.get("num_classes", 7))
+        num_classes = int(resolved_jet_config.get("num_classes", 7))
         print(f"[INFO] Creating ClassMixtureJet model ({num_classes} independent class flows)")
-        orig_model = ClassMixtureJet(**jet_config).to(device)
+        orig_model = ClassMixtureJet(**resolved_jet_config).to(device)
     elif class_conditional:
-        num_classes = int(jet_config.get("num_classes", 19))
+        num_classes = int(resolved_jet_config.get("num_classes", 19))
         print(
             f"[INFO] Creating class-conditional JeT model ({num_classes} classes, "
             f"GMM prior + contrastive loss lambda={lambda_contrast}, tau={contrast_tau})"
         )
-        orig_model = Jet(**jet_config).to(device)
+        orig_model = Jet(**resolved_jet_config).to(device)
     else:
         print("[INFO] Creating unconditioned JeT model")
-        orig_model = Jet(**jet_config).to(device)
+        orig_model = Jet(**resolved_jet_config).to(device)
 
     print(f"# Params: {sum(p.numel() for p in orig_model.parameters() if p.requires_grad):,}")
 
@@ -291,7 +298,7 @@ def train(
                 model=orig_model.state_dict(),
                 opt=opt.state_dict(),
                 epoch=epoch,
-                jet_config=jet_config,
+                jet_config=resolved_jet_config,
                 class_conditional=class_conditional,
                 is_mixture=is_mixture,
             ),
@@ -369,7 +376,7 @@ def train(
                     model=orig_model.state_dict(),
                     opt=opt.state_dict(),
                     epoch=epoch,
-                    jet_config=jet_config,
+                    jet_config=resolved_jet_config,
                     class_conditional=class_conditional,
                     is_mixture=is_mixture,
                 ),

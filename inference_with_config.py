@@ -23,15 +23,20 @@ parser.add_argument(
     help="Enable ClassMixtureJet (independent flow per metaclass) inference",
 )
 parser.add_argument(
+    "--weighted_attention",
+    action="store_true",
+    help="Enable 2D spatial Gaussian weighted attention on the final coupling layer",
+)
+parser.add_argument(
     "--num_classes",
     type=int,
-    default=None,
+    default=19,
     help="Number of semantic classes (defaults to 7 for --class_mixture_jet, 19 for --class_conditional)",
 )
 parser.add_argument(
     "--checkpoint",
     type=str,
-    default="src/best_jet_dino_8M_10epochs.pt",
+    default="src/best_jet_dino_8M_10epochs_19_different_priors_contrastive_loss.pt",
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 parser.add_argument(
@@ -62,6 +67,7 @@ jet_config = dict(
     scale_factor=2.0,
     class_conditional=is_conditional,
     is_mixture=is_mixture,
+    weighted_attention=args.weighted_attention,
     num_classes=num_classes,
     coupling_types=(
         "channels", "channels",
@@ -88,6 +94,7 @@ def compute_bpd_score_map(
         image_path=SAMPLE_IMAGE,
         jet_model_path=JET_CHECKPOINT,
         jet_config=jet_config,
+        weighted_attention=args.weighted_attention,
         patch_batch_size=patch_batch_size,
         hf_token=os.getenv("HF_TOKEN"),
         image_interpolate_factor=image_interpolate_factor,

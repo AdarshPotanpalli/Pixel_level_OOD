@@ -85,6 +85,7 @@ def run_patch_inference(
     image_path: str,
     jet_model_path: str,
     jet_config: dict = {},
+    weighted_attention: bool = False,
     dinov3_model_name: str = "facebook/dinov3-vits16-pretrain-lvd1689m",
     patch_batch_size: int = 256,
     hf_token: str = None,
@@ -110,7 +111,12 @@ def run_patch_inference(
 
     print("[INFO] Loading trained JeT model...")
     checkpoint = torch.load(jet_model_path, map_location=device)
-    resolved_config = checkpoint.get("jet_config", jet_config) or jet_config
+    resolved_config = dict(checkpoint.get("jet_config", jet_config) or jet_config)
+    if "weighted_attention" not in resolved_config:
+        resolved_config["weighted_attention"] = bool(weighted_attention)
+    else:
+        resolved_config["weighted_attention"] = bool(resolved_config["weighted_attention"])
+
     is_mixture = bool(
         checkpoint.get("is_mixture", resolved_config.get("is_mixture", False))
     )
@@ -131,7 +137,7 @@ def run_patch_inference(
 
     print(
         f"[INFO] Architecture: {arch_name} | class_conditional={orig_jet_model.class_conditional}"
-        f" (num_classes={orig_jet_model.num_classes})"
+        f" (num_classes={orig_jet_model.num_classes}) | weighted_attention={resolved_config['weighted_attention']}"
     )
 
     # Freeze weights

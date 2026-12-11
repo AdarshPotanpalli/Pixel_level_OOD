@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import math
 from typing import Optional
 from typing import Tuple
 
@@ -85,6 +86,7 @@ class Jet(nn.Module):
         class_conditional: bool = False, # set True to enable class conditioning
         num_classes: int = 19, # number of semantic classes (used when class_conditional=True)
         is_mixture: bool = False,
+        weighted_attention: bool = False,
         coupling_types: Tuple[str] = (
             "channels", "channels",
             "channels", "channels",
@@ -102,6 +104,7 @@ class Jet(nn.Module):
         self.coupling_layers = coupling_layers
         self.class_conditional = class_conditional
         self.num_classes = num_classes if class_conditional else None
+        self.weighted_attention = bool(weighted_attention)
 
         # Learnable class-conditional Gaussian prior p(z | y) = N(mu_y, sigma_y^2)
         if self.class_conditional:
@@ -128,8 +131,9 @@ class Jet(nn.Module):
                     num_heads=num_heads,
                     scale_factor=scale_factor,
                     num_classes=self.num_classes,
+                    weighted_attention=(i == coupling_layers - 1 and self.weighted_attention),
                 )
-                for _ in range(coupling_layers)
+                for i in range(coupling_layers)
             ]
         )
 
@@ -237,6 +241,7 @@ class Coupling(nn.Module):
         num_heads: int = 4,
         scale_factor: float = 2.0,
         num_classes: Optional[int] = None,
+        weighted_attention: bool = False,
     ):
         super().__init__()
         self.depth = depth
@@ -250,6 +255,7 @@ class Coupling(nn.Module):
             width=width,
             num_heads=num_heads,
             num_classes=num_classes,
+            weighted_attention=weighted_attention,
         )
 
     @autocast(enabled=False, device_type="cuda")
@@ -362,6 +368,7 @@ class DNN(nn.Module):
         width: int = 256,
         num_heads: int = 4,
         num_classes: Optional[int] = None,
+        weighted_attention: bool = False,
     ):
         super().__init__()
         self.depth = depth
@@ -376,7 +383,13 @@ class DNN(nn.Module):
         if self.class_emb is not None:
             init.zeros_(self.class_emb.weight)
 
-        self.encoder = Encoder(width, depth, num_heads=num_heads)
+        self.encoder = Encoder(
+            width,
+            depth,
+            num_heads=num_heads,
+            n_patches=n_patches,
+            weighted_attention=weighted_attention,
+        )
         self.final_proj = nn.Linear(width, out_dim)
 
         init.zeros_(self.final_proj.weight)
@@ -400,13 +413,24 @@ class Encoder(nn.Module):
         mlp_dim: Optional[int] = None,
         num_heads: int = 8,
         dropout: float = 0.0,
+        n_patches: int = 9,
+        weighted_attention: bool = False,
     ):
         super().__init__()
         self.depth = depth
 
         layers = []
         for _ in range(self.depth): # which means Encoder1DBlock is of depth 1
-            layers.append(Encoder1DBlock(width, mlp_dim, num_heads, dropout))
+            layers.append(
+                Encoder1DBlock(
+                    width,
+                    mlp_dim,
+                    num_heads,
+                    dropout,
+                    n_patches=n_patches,
+                    weighted_attention=weighted_attention,
+                )
+            )
 
         self.blocks = nn.Sequential(*layers)
         self.ln = nn.LayerNorm(width)
@@ -423,8 +447,25 @@ class Encoder1DBlock(nn.Module): # a single encoder block
         mlp_dim: Optional[int] = None,
         num_heads: int = 12,
         dropout: float = 0.0,
+        n_patches: int = 9,
+        weighted_attention: bool = False,
     ):
         super().__init__()
+        self.weighted_attention = bool(weighted_attention)
+        if self.weighted_attention:
+            grid_size = int(math.isqrt(n_patches))
+            coords = t.stack(
+                t.meshgrid(t.arange(grid_size), t.arange(grid_size), indexing="ij"),
+                dim=-1,
+            ).reshape(n_patches, 2).float()
+            center = t.tensor([(grid_size - 1) / 2.0, (grid_size - 1) / 2.0], dtype=t.float32)
+            dist_sq = ((coords - center) ** 2).sum(dim=-1)
+            gaussian = t.exp(-dist_sq / (2.0 * 1.0 ** 2))
+            gaussian = gaussian * (n_patches / gaussian.sum())
+            self.register_buffer("gaussian_weight", gaussian.view(1, n_patches, 1), persistent=False)
+        else:
+            self.register_buffer("gaussian_weight", None, persistent=False)
+
         self.ln1 = nn.LayerNorm(width)
         self.mha = nn.MultiheadAttention(
             width,
@@ -439,6 +480,8 @@ class Encoder1DBlock(nn.Module): # a single encoder block
         self.mlp = MLP(width, mlp_dim=mlp_dim, dropout=dropout)
 
     def forward(self, x: t.Tensor):
+        if self.gaussian_weight is not None and x.shape[1] == self.gaussian_weight.shape[1]:
+            x = x * self.gaussian_weight
         y = self.ln1(x)
         y, _ = self.mha(y, y, y, need_weights=False)
         y = self.dropout(y)
