@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from src import Jet, ClassMixtureJet
 from src.util import bits_per_dim, bits_per_dim_per_patch
 from src.util import cosine_schedule
-from src.util import RawFeatureDataset
+from src.util import RawFeatureDataset, ImageDataset
 from transformers import AutoModel
 from dotenv import load_dotenv
 from pathlib import Path
@@ -39,6 +39,8 @@ def train(
     weight_decay=1e-4,  # AdamW weight decay
     adam_betas=(0.9, 0.95),  # coefficients of AdamW
     features_path_train="/mnt/wsl/l/train_features",  # feature maps train path
+    use_image_dataset: bool = False,
+    image_path_train: str = "dataset/cityscapes/leftImg8bit/train",
     labels_path_train="/mnt/wsl/l/train_labels",  # labels path in cityscapes trainIds/metaclasses (0..C-1, 255), H/16 W/16
     num_workers=2,
     patch_stride=3,
@@ -84,24 +86,48 @@ def train(
     best_val_aupr = 0
     patience_counter = 0
 
-    print("[INFO] Creating train and val dataset")
-    dataset = RawFeatureDataset(
-        features_path_train,
-        label_dir=labels_path_train if class_conditional else None,
-    )
+    # loading the Dino V3 model and putting it on eval mode
+    print(f"[INFO] Loading DINOv3 backbone: {dinov3_model_name}")
+    dino_model = AutoModel.from_pretrained(dinov3_model_name, token=hf_token).to(device)
+    dino_model.eval()
+    for p in dino_model.parameters():
+        p.requires_grad = False
 
-    # Get configuration from a sample (supports either feat tensor or (feat, label_map) tuple)
+    print("[INFO] Creating train and val dataset")
+    if use_image_dataset:
+        print(f"[INFO] Using ImageDataset from: {image_path_train}")
+        dataset = ImageDataset(
+            image_dir=image_path_train,
+            label_dir=labels_path_train if class_conditional else None,
+            is_train=True,
+        )
+    else:
+        print(f"[INFO] Using RawFeatureDataset from: {features_path_train}")
+        dataset = RawFeatureDataset(
+            features_path_train,
+            label_dir=labels_path_train if class_conditional else None,
+        )
+
+    # Get configuration from a sample
     first_item = dataset[0]
     if isinstance(first_item, (tuple, list)):
-        sample_shape = first_item[0].shape  # e.g., (64, 128, 384) -> (H, W, C)
+        raw_sample = first_item[0]
     else:
         if class_conditional:
             raise ValueError(
-                "class_conditional=True / is_mixture=True requires RawFeatureDataset to return (feature_map, label_map)."
+                "class_conditional=True / is_mixture=True requires the dataset to return (data, label_map)."
             )
-        sample_shape = first_item.shape
+        raw_sample = first_item
 
-    channels = sample_shape[-1]
+    if use_image_dataset:
+        # raw_sample is (3, H, W) -> DINOv3 feature map will be (H/16, W/16, D)
+        img_h, img_w = raw_sample.shape[-2], raw_sample.shape[-1]
+        channels = int(resolved_jet_config["patch_dim"])
+        sample_shape = (img_h // 16, img_w // 16, channels)
+    else:
+        sample_shape = raw_sample.shape  # e.g., (64, 128, 384) -> (H, W, C)
+        channels = sample_shape[-1]
+
     patch_dim_count = 3 * 3 * channels
 
     print("[INFO] Creating train and val dataloader")
@@ -145,8 +171,6 @@ def train(
     else:
         model = t.compile(orig_model)
 
-    dino_model = AutoModel.from_pretrained(dinov3_model_name, token=hf_token).to(device)
-
     print("[INFO] Configuring optimizer and lr scheduler")
     opt = t.optim.AdamW(
         model.parameters(), betas=adam_betas, weight_decay=weight_decay, lr=learning_rate
@@ -162,6 +186,8 @@ def train(
     scheduler = cosine_schedule(
         opt, num_warmup_steps=warmup_steps, num_training_steps=total_steps, min_lr_scale=0.01
     )
+
+    num_prefix_tokens = 1 + getattr(dino_model.config, "num_register_tokens", 0)
 
     print("[INFO] Starting training loop")
     gn = 0.0
@@ -179,13 +205,23 @@ def train(
 
         for batch in dataloader:
             if class_conditional:
-                image_feature_map, label_map = batch
-                image_feature_map = image_feature_map.to(device)
-                label_map = label_map.to(device)
+                data, label_map = batch
+                data = data.to(device, non_blocking=True)
+                label_map = label_map.to(device, non_blocking=True)
             else:
-                image_feature_map = batch[0] if isinstance(batch, (tuple, list)) else batch
-                image_feature_map = image_feature_map.to(device)
+                data = batch[0] if isinstance(batch, (tuple, list)) else batch
+                data = data.to(device, non_blocking=True)
                 label_map = None
+
+            if use_image_dataset:
+                with t.no_grad(), t.amp.autocast("cuda", dtype=t.bfloat16, enabled=(device != "cpu")):
+                    outputs = dino_model(data)
+                    patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
+                    B_img, _, D_feat = patch_tokens.shape
+                    h_p, w_p = data.shape[-2] // 16, data.shape[-1] // 16
+                    image_feature_map = patch_tokens.reshape(B_img, h_p, w_p, D_feat).float()
+            else:
+                image_feature_map = data
 
             if patch_stride > 1:
                 dy = t.randint(0, patch_stride, (1,)).item()

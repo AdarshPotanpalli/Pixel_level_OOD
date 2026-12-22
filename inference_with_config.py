@@ -40,6 +40,12 @@ parser.add_argument(
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 parser.add_argument(
+    "--dinov3_model_name",
+    type=str,
+    default="facebook/dinov3-vits16-pretrain-lvd1689m",
+    help="HuggingFace DINOv3 backbone name matching the checkpoint (e.g., vits16, vitb16, vitl16)",
+)
+parser.add_argument(
     "--threshold",
     type=float,
     default=None,
@@ -95,6 +101,7 @@ def compute_bpd_score_map(
         jet_model_path=JET_CHECKPOINT,
         jet_config=jet_config,
         weighted_attention=args.weighted_attention,
+        dinov3_model_name=args.dinov3_model_name,
         patch_batch_size=patch_batch_size,
         hf_token=os.getenv("HF_TOKEN"),
         image_interpolate_factor=image_interpolate_factor,
@@ -199,6 +206,7 @@ def inference_and_interpolation(
         heatmap_numpy=heatmap_numpy,
         output_png=output_png,
         threshold=active_threshold,
+        global_vmax=1,  # prevent small regions just above threshold from saturating to red
     )
 
     return heatmap_numpy
@@ -221,7 +229,6 @@ if __name__ == "__main__":
 
     label_dir = Path("dataset/RoadAnomaly/frames")
     label_masks = sorted(str(p) for p in label_dir.glob("*.labels/labels_semantic_color.png"))
-    
 
     if INFERENCE_OVER_A_SINGLE_IMAGE:
         output_filename = f"{Path(SAMPLE_IMAGE).stem}_overlay.png"
@@ -234,12 +241,13 @@ if __name__ == "__main__":
             feature_map_interpolate_factor=1,
             anomaly_scores_interpolate_factor=16,
         )
-        evaluation_metrics = evaluate_dataset(
-            bpd_maps=[score_map],
-            mask_paths=["dataset/dataset_AnomalyTrack/labels_masks/validation0000_labels_semantic_color.png"],
-        )
-        
-        print(evaluation_metrics)
+
+        ## evaluation metrics on a single image ----------
+        # evaluation_metrics = evaluate_dataset(
+        #     bpd_maps=[score_map],
+        #     mask_paths=["dataset/dataset_AnomalyTrack/labels_masks/validation0000_labels_semantic_color.png"],
+        # )
+        # print(evaluation_metrics)
 
     else:
         anomaly_score_maps = []

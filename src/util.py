@@ -11,6 +11,7 @@ from safetensors.torch import load_file
 from torch.distributions import Normal
 from torch.optim.lr_scheduler import LambdaLR  # pytorch's learning rate scheduler to schedule the lr using a user defined function
 from torch.utils.data import Dataset
+from torchvision import transforms
 from torchvision.io import read_image  # reads and converts image to tensor
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_curve
@@ -18,7 +19,7 @@ from PIL import Image
 
 
 def evaluate_dataset(bpd_maps, mask_paths, non_ood = [255,255,255], ood = [255,102,0]):
-  """Computes global AUPR and FPR@95TPR using pre-upsampled 2D BPD maps (H, W)
+  """Computes global AUPR and FPR@95TPR using the 2D BPD maps (H, W)
 
   and RGB masks where:
     - (0, 0, 0)       = Ignore / Void
@@ -249,47 +250,94 @@ class RawFeatureDataset(Dataset):
             return features, labels
         return features
     
-    
-# ===================== Dataset (with purity threshold) for class conditional ==============
 
-class FeatureWindowDatasetPurity(Dataset):
-    def __init__(self, feature_dir, purity_dir=None, purity_threshold=0.90):
-        self.windows = []
+# ===================== Image-Level Dataset (On-the-Fly DINOv3 Extraction) ==============
 
-        feature_paths = sorted(Path(feature_dir).rglob("*.pt"))
+class ImageDataset(Dataset):
+    """Loads raw RGB images (and optional semantic label masks) for real-time
 
-        for feature_path in feature_paths:
-            features = t.load(feature_path, map_location="cpu")
+    DINOv3 feature extraction with minimal image-level augmentations:
+    random crop, random horizontal flip, and brightness/contrast jitter.
+    """
 
-            if isinstance(features, dict):
-                features = features["features"]
+    def __init__(
+        self,
+        image_dir,
+        label_dir: Optional[str] = None,
+        is_train: bool = True,
+        extensions=(".png", ".jpg", ".jpeg", ".webp"),
+        crop_size: Optional[tuple] = None,  # (H, W), must be divisible by 16
+        brightness: float = 0.2, # +- 20%
+        contrast: float = 0.2, # +- 20%
+    ):
+        self.image_dir = Path(image_dir)
+        self.image_paths = sorted(
+            p for p in self.image_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in extensions
+        )
+        if not self.image_paths:
+            raise RuntimeError(f"No image files found in {image_dir}")
 
-            features = features.float()
-            features = features.permute(2, 0, 1).unsqueeze(0)
+        self.label_dir = Path(label_dir) if label_dir is not None else None
+        self.is_train = is_train
+        self.crop_size = crop_size
 
-            patches = F.unfold(features, kernel_size=3, stride=1)
-            patches = patches.squeeze(0).transpose(0, 1)
-            patches = patches.reshape(-1, 768, 3, 3)
-            patches = patches.permute(0, 2, 3, 1).contiguous()
+        photometric_ops = []
+        if self.is_train and (brightness > 0.0 or contrast > 0.0):
+            photometric_ops.append(
+                transforms.ColorJitter(brightness=brightness, contrast=contrast)
+            )
 
-            if purity_dir is not None:
-                purity_path = Path(purity_dir) / feature_path.name
-                purity = t.load(purity_path, map_location="cpu")
-
-                centre_purity = purity[1:-1, 1:-1].reshape(-1)
-                valid = centre_purity >= purity_threshold
-
-                patches = patches[valid]
-
-            self.windows.append(patches)
-
-        if not self.windows:
-            raise RuntimeError(f"No feature windows found in {feature_dir}")
-
-        self.windows = t.cat(self.windows, dim=0)
+        self.image_transform = transforms.Compose(
+            photometric_ops
+            + [
+                transforms.ToTensor(),
+                transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406],
+                    std=[0.229, 0.224, 0.225],
+                ),
+            ]
+        )
 
     def __len__(self):
-        return len(self.windows)
+        return len(self.image_paths)
 
-    def __getitem__(self, idx):
-        return self.windows[idx]
+    def __getitem__(self, index):
+        image_path = self.image_paths[index]
+        image = Image.open(image_path).convert("RGB")
+
+        labels = None
+        if self.label_dir is not None:
+            city_name = image_path.parent.name
+            base_stem = image_path.stem.replace("_leftImg8bit", "")
+            label_path = self.label_dir / city_name / f"{base_stem}_gtFine_labelTrainIds.png"
+            mask_np = np.array(Image.open(label_path), dtype=np.uint8)
+            labels = t.from_numpy(mask_np).long()
+
+        if self.is_train:
+            # 1. Joint Random Crop (aligned to 16px DINOv3 patch grid)
+            if self.crop_size is not None:
+                i, j, h, w = transforms.RandomCrop.get_params(image, output_size=self.crop_size)
+                i = (i // 16) * 16
+                j = (j // 16) * 16
+                image = transforms.functional.crop(image, i, j, h, w)
+
+                if labels is not None:
+                    # Handle either full-res (H, W) masks or downsampled (H/16, W/16) masks
+                    if labels.shape[0] == image.height and labels.shape[1] == image.width:
+                        labels = labels[i : i + h, j : j + w]
+                    else:
+                        li, lj, lh, lw = i // 16, j // 16, h // 16, w // 16
+                        labels = labels[li : li + lh, lj : lj + lw]
+
+            # 2. Joint Random Horizontal Flip
+            if t.rand(1).item() < 0.5:
+                image = transforms.functional.hflip(image)
+                if labels is not None:
+                    labels = t.flip(labels, dims=[1])
+
+        image_tensor = self.image_transform(image)  # Shape: (3, H, W)
+
+        if labels is not None:
+            return image_tensor, labels
+        return image_tensor

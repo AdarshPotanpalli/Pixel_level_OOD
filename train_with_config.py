@@ -55,6 +55,17 @@ parser.add_argument(
     default="dataset/cityscapes/gtFine_trainIds_metaclasses_16/train",
     help="Directory containing (H/16, W/16) purity label masks",
 )
+parser.add_argument(
+    "--image_dataset",
+    action="store_true",
+    help="Use raw RGB ImageDataset and extract DINOv3 features on-the-fly",
+)
+parser.add_argument(
+    "--dinov3_model_name",
+    type=str,
+    default="facebook/dinov3-vits16-pretrain-lvd1689m",
+    help="HuggingFace DINOv3 backbone name (e.g., vits16, vitb16, vitl16)",
+)
 
 args = parser.parse_args()
 
@@ -73,11 +84,23 @@ else:
         "dataset/cityscapes/gtFine_trainIds_metaclasses_16/train"
     )
 
+# Auto-select patch_dim from DINOv3 backbone when using --image_dataset
+if args.image_dataset:
+    model_name_lower = args.dinov3_model_name.lower()
+    if "vitl" in model_name_lower:
+        patch_dim = 1024
+    elif "vitb" in model_name_lower:
+        patch_dim = 768
+    else:
+        patch_dim = 384
+else:
+    patch_dim = 384
+
 device = "cuda" if t.cuda.is_available() else "cpu"
 
 jet_config = dict(
     patch_size=1,
-    patch_dim=384,
+    patch_dim=patch_dim,
     n_patches=9,
     coupling_layers=args.coupling_layers,
     block_depth=args.block_depth,
@@ -118,6 +141,9 @@ if __name__ == "__main__":
         weight_decay=1e-4,
         adam_betas=(0.9, 0.95),
         features_path_train="dataset/cityscapes/cityscapes_dinov3_vits_features/train",
+        use_image_dataset=args.image_dataset,
+        image_path_train="dataset/cityscapes/leftImg8bit/train",
+        dinov3_model_name=args.dinov3_model_name,
         labels_path_train=labels_path,
         num_workers=2,
         patch_stride=3,
