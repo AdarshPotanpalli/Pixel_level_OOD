@@ -17,7 +17,7 @@ from sklearn.metrics import average_precision_score, roc_curve
 from PIL import Image
 
 
-def evaluate_dataset(bpd_maps, mask_paths):
+def evaluate_dataset(bpd_maps, mask_paths, non_ood = [255,255,255], ood = [255,102,0]):
   """Computes global AUPR and FPR@95TPR using pre-upsampled 2D BPD maps (H, W)
 
   and RGB masks where:
@@ -39,9 +39,9 @@ def evaluate_dataset(bpd_maps, mask_paths):
 
     # Match exact RGB colors
     is_non_ood = (
-        (rgb[:, :, 0] == 255) & (rgb[:, :, 1] == 255) & (rgb[:, :, 2] == 255)
+        (rgb[:, :, 0] == non_ood[0]) & (rgb[:, :, 1] == non_ood[1]) & (rgb[:, :, 2] == non_ood[2])
     )
-    is_ood = (rgb[:, :, 0] == 255) & (rgb[:, :, 1] == 102) & (rgb[:, :, 2] == 0)
+    is_ood = (rgb[:, :, 0] == ood[0]) & (rgb[:, :, 1] == ood[1]) & (rgb[:, :, 2] == ood[2])
 
     # Exclude (0, 0, 0) black ignore pixels
     valid_mask = is_non_ood | is_ood

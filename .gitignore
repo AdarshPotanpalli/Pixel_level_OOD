@@ -7,3 +7,4 @@ dataset/
 .env
 logs/
 testing.ipynb
+*.png

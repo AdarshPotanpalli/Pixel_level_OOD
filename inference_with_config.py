@@ -36,7 +36,7 @@ parser.add_argument(
 parser.add_argument(
     "--checkpoint",
     type=str,
-    default="src/best_jet_dino_8M_10epochs_19_different_priors_contrastive_loss.pt",
+    default="src/best_jet_dino_30M_100epochs.pt",
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 parser.add_argument(
@@ -60,8 +60,8 @@ jet_config = dict(
     patch_size=1,
     patch_dim=384,
     n_patches=9,
-    coupling_layers=8,
-    block_depth=2,
+    coupling_layers=16,
+    block_depth=4,
     block_width=192,
     num_heads=3,
     scale_factor=2.0,
@@ -209,11 +209,19 @@ if __name__ == "__main__":
     # SAMPLE_IMAGE = "dataset/cityscapes/leftImg8bit/test/berlin/berlin_000000_000019_leftImg8bit.png"
     JET_CHECKPOINT = args.checkpoint
 
-    img_dir = Path("dataset/dataset_AnomalyTrack/images")
-    sample_images = sorted(str(p) for p in img_dir.glob("validation*.jpg"))
+    # ===================== Anomaly Track Validation set ======================
+    # img_dir = Path("dataset/dataset_AnomalyTrack/images")
+    # sample_images = sorted(str(p) for p in img_dir.glob("validation*.jpg"))
 
-    label_dir = Path("dataset/dataset_AnomalyTrack/labels_masks")
-    label_masks = sorted(str(p) for p in label_dir.glob("*_labels_semantic_color.png"))
+    # label_dir = Path("dataset/dataset_AnomalyTrack/labels_masks")
+    # label_masks = sorted(str(p) for p in label_dir.glob("*_labels_semantic_color.png"))
+    # ============================Road Anomaly ================================
+    img_dir = Path("dataset/RoadAnomaly/frames")
+    sample_images = sorted(str(p) for p in img_dir.glob("*.webp"))
+
+    label_dir = Path("dataset/RoadAnomaly/frames")
+    label_masks = sorted(str(p) for p in label_dir.glob("*.labels/labels_semantic_color.png"))
+    
 
     if INFERENCE_OVER_A_SINGLE_IMAGE:
         output_filename = f"{Path(SAMPLE_IMAGE).stem}_overlay.png"
@@ -230,6 +238,7 @@ if __name__ == "__main__":
             bpd_maps=[score_map],
             mask_paths=["dataset/dataset_AnomalyTrack/labels_masks/validation0000_labels_semantic_color.png"],
         )
+        
         print(evaluation_metrics)
 
     else:
@@ -247,6 +256,8 @@ if __name__ == "__main__":
         evaluation_metrics = evaluate_dataset(
             bpd_maps=anomaly_score_maps,
             mask_paths=label_masks,
+            ood= [255, 69, 0],
+            non_ood= [0, 0, 0]
         )
         print(evaluation_metrics)
 
