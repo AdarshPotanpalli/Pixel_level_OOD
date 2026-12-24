@@ -36,7 +36,7 @@ parser.add_argument(
 parser.add_argument(
     "--checkpoint",
     type=str,
-    default="src/best_jet_dino_30M_100epochs.pt",
+    default="src/best_jet_dino_8M_10epochs_Vits_randomCrop_noisedrop_Image_dataset.pt",
     help="Path to the trained JeT / ClassMixtureJet checkpoint",
 )
 parser.add_argument(

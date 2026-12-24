@@ -266,7 +266,7 @@ class ImageDataset(Dataset):
         label_dir: Optional[str] = None,
         is_train: bool = True,
         extensions=(".png", ".jpg", ".jpeg", ".webp"),
-        crop_size: Optional[tuple] = None,  # (H, W), must be divisible by 16
+        crop_size: Optional[tuple] = (512,1028),  # (H, W), must be divisible by 16
         brightness: float = 0.2, # +- 20%
         contrast: float = 0.2, # +- 20%
     ):

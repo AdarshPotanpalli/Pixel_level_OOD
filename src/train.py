@@ -214,12 +214,26 @@ def train(
                 label_map = None
 
             if use_image_dataset:
-                with t.no_grad(), t.amp.autocast("cuda", dtype=t.bfloat16, enabled=(device != "cpu")):
+                with t.no_grad(), t.amp.autocast("cuda", dtype=t.float16, enabled=(device != "cpu")):
                     outputs = dino_model(data)
                     patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
                     B_img, _, D_feat = patch_tokens.shape
                     h_p, w_p = data.shape[-2] // 16, data.shape[-1] // 16
                     image_feature_map = patch_tokens.reshape(B_img, h_p, w_p, D_feat).float()
+                    
+                    # Exact same feature-space augmentations as RawFeatureDataset
+                    noise_scale = 0.015
+                    channel_drop = 0.05
+                    if channel_drop > 0.0:
+                        image_feature_map = F.dropout2d(
+                            image_feature_map.permute(0, 3, 1, 2),
+                            p=channel_drop,
+                            training=True,
+                        ).permute(0, 2, 3, 1)
+
+                    if noise_scale > 0.0:
+                        noise_std = noise_scale * image_feature_map.std(dim=(1, 2, 3), keepdim=True)
+                        image_feature_map = image_feature_map + t.randn_like(image_feature_map) * noise_std
             else:
                 image_feature_map = data
 
