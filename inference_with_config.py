@@ -10,6 +10,8 @@ from pathlib import Path
 from src.util import evaluate_dataset
 import argparse
 
+CONVNEXT_SIZE_REDUCTION_FACTORS = {1: 4, 2: 8, 3: 16, 4: 32}
+
 parser = argparse.ArgumentParser(description="CLI configurations for JeT inference")
 
 parser.add_argument(
@@ -43,7 +45,14 @@ parser.add_argument(
     "--dinov3_model_name",
     type=str,
     default="facebook/dinov3-vits16-pretrain-lvd1689m",
-    help="HuggingFace DINOv3 backbone name matching the checkpoint (e.g., vits16, vitb16, vitl16)",
+    help="HuggingFace DINOv3 backbone name matching the checkpoint (e.g., vits16, vitb16, vitl16, convnext-large)",
+)
+parser.add_argument(
+    "--convnext_stage",
+    type=int,
+    choices=[1, 2, 3, 4],
+    default=None,
+    help="ConvNeXt feature stage to extract (1-4). Only applicable when --dinov3_model_name is a ConvNeXt model.",
 )
 parser.add_argument(
     "--threshold",
@@ -55,6 +64,18 @@ parser.add_argument(
 args = parser.parse_args()
 
 load_dotenv()
+
+# Validate --convnext_stage
+is_convnext = "convnext" in args.dinov3_model_name.lower()
+if is_convnext and args.convnext_stage is None:
+    parser.error(
+        "--convnext_stage (1, 2, 3, or 4) is required when using a ConvNeXt model."
+    )
+if not is_convnext and args.convnext_stage is not None:
+    parser.error(
+        f"--convnext_stage={args.convnext_stage} is only valid for ConvNeXt models, not '{args.dinov3_model_name}'."
+    )
+convnext_stage = args.convnext_stage if is_convnext else None
 
 INFERENCE_OVER_A_SINGLE_IMAGE = False
 
@@ -106,6 +127,7 @@ def compute_bpd_score_map(
         hf_token=os.getenv("HF_TOKEN"),
         image_interpolate_factor=image_interpolate_factor,
         feature_map_interpolate_factor=feature_map_interpolate_factor,
+        convnext_stage=convnext_stage,
     )
 
     spatial_bpd_map = bpds.reshape(out_shape)
@@ -116,9 +138,14 @@ def compute_bpd_score_map(
         mode="replicate",
     )
 
+    score_scale_factor = (
+        CONVNEXT_SIZE_REDUCTION_FACTORS[convnext_stage] // feature_map_interpolate_factor
+        if is_convnext
+        else anomaly_scores_interpolate_factor
+    )
     native_heatmap_tensor = F.interpolate(
         padded_features,
-        scale_factor=anomaly_scores_interpolate_factor,
+        scale_factor=score_scale_factor,
         mode="bilinear",
         align_corners=False,
     ).squeeze()

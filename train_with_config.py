@@ -64,7 +64,14 @@ parser.add_argument(
     "--dinov3_model_name",
     type=str,
     default="facebook/dinov3-vits16-pretrain-lvd1689m",
-    help="HuggingFace DINOv3 backbone name (e.g., vits16, vitb16, vitl16)",
+    help="HuggingFace DINOv3 backbone name (e.g., vits16, vitb16, vitl16, convnext-large)",
+)
+parser.add_argument(
+    "--convnext_stage",
+    type=int,
+    choices=[1, 2, 3, 4],
+    default=None,
+    help="ConvNeXt feature stage to extract (1-4). Only applicable when --dinov3_model_name is a ConvNeXt model.",
 )
 
 args = parser.parse_args()
@@ -84,10 +91,26 @@ else:
         "dataset/cityscapes/gtFine_trainIds_metaclasses_16/train"
     )
 
+# Validate --convnext_stage
+model_name_lower = args.dinov3_model_name.lower()
+is_convnext = "convnext" in model_name_lower
+
+if is_convnext and args.convnext_stage is None:
+    parser.error(
+        "--convnext_stage (1, 2, 3, or 4) is required when using a ConvNeXt model."
+    )
+if not is_convnext and args.convnext_stage is not None:
+    parser.error(
+        f"--convnext_stage={args.convnext_stage} is ignored for non-ConvNeXt model '{args.dinov3_model_name}'."
+    )
+convnext_stage = args.convnext_stage if is_convnext else None
+
 # Auto-select patch_dim from DINOv3 backbone when using --image_dataset
 if args.image_dataset:
-    model_name_lower = args.dinov3_model_name.lower()
-    if "vitl" in model_name_lower:
+    if is_convnext:
+        convnext_large_dims = {1: 192, 2: 384, 3: 768, 4: 1536}
+        patch_dim = convnext_large_dims[convnext_stage]
+    elif "vitl" in model_name_lower:
         patch_dim = 1024
     elif "vitb" in model_name_lower:
         patch_dim = 768
@@ -144,6 +167,7 @@ if __name__ == "__main__":
         use_image_dataset=args.image_dataset,
         image_path_train="dataset/cityscapes/leftImg8bit/train",
         dinov3_model_name=args.dinov3_model_name,
+        convnext_stage=convnext_stage,
         labels_path_train=labels_path,
         num_workers=2,
         patch_stride=3,

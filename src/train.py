@@ -25,6 +25,7 @@ from src.util import evaluate_dataset, class_conditional_prior_bpd_and_contrast
 load_dotenv()
 hf_token = os.getenv("HF_TOKEN")
 
+CONVNEXT_SIZE_REDUCTION_FACTORS = {1: 4, 2: 8, 3: 16, 4: 32}
 
 def train(
     jet_config={},  # supports unconditioned Jet, class-conditional Jet, and ClassMixtureJet (is_mixture=True)
@@ -52,6 +53,7 @@ def train(
     min_delta=0.05,
     metrics="metrics",
     dinov3_model_name: str = "facebook/dinov3-vits16-pretrain-lvd1689m",
+    convnext_stage: int = None,
     val_dir: str = Path("dataset/dataset_AnomalyTrack"),
     image_interpolate_factor=1,
     feature_map_interpolate_factor=1,
@@ -70,6 +72,13 @@ def train(
 
     is_mixture = bool(resolved_jet_config.get("is_mixture", False))
     class_conditional = bool(resolved_jet_config.get("class_conditional", False)) or is_mixture
+
+    is_convnext = "convnext" in dinov3_model_name.lower()
+    if is_convnext:
+        size_reduction_factor = CONVNEXT_SIZE_REDUCTION_FACTORS[convnext_stage]
+    else:
+        convnext_stage = None
+        size_reduction_factor = 16
 
     # Setup logging directory and file paths
     os.makedirs(log_dir, exist_ok=True)
@@ -120,10 +129,10 @@ def train(
         raw_sample = first_item
 
     if use_image_dataset:
-        # raw_sample is (3, H, W) -> DINOv3 feature map will be (H/16, W/16, D)
+        # raw_sample is (3, H, W) -> DINOv3 feature map will be (H/size_reduction_factor, W/size_reduction_factor, D)
         img_h, img_w = raw_sample.shape[-2], raw_sample.shape[-1]
         channels = int(resolved_jet_config["patch_dim"])
-        sample_shape = (img_h // 16, img_w // 16, channels)
+        sample_shape = (img_h // size_reduction_factor, img_w // size_reduction_factor, channels)
     else:
         sample_shape = raw_sample.shape  # e.g., (64, 128, 384) -> (H, W, C)
         channels = sample_shape[-1]
@@ -215,12 +224,21 @@ def train(
 
             if use_image_dataset:
                 with t.no_grad(), t.amp.autocast("cuda", dtype=t.float16, enabled=(device != "cpu")):
-                    outputs = dino_model(data)
-                    patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
-                    B_img, _, D_feat = patch_tokens.shape
-                    h_p, w_p = data.shape[-2] // 16, data.shape[-1] // 16
-                    image_feature_map = patch_tokens.reshape(B_img, h_p, w_p, D_feat).float()
-                    
+                    if is_convnext:
+                        outputs = dino_model(data, output_hidden_states=True)
+                        image_feature_map = (
+                            outputs.hidden_states[convnext_stage]
+                            .permute(0, 2, 3, 1)
+                            .contiguous()
+                            .float()
+                        )
+                    else:
+                        outputs = dino_model(data)
+                        patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
+                        B_img, _, D_feat = patch_tokens.shape
+                        h_p, w_p = data.shape[-2] // 16, data.shape[-1] // 16
+                        image_feature_map = patch_tokens.reshape(B_img, h_p, w_p, D_feat).float()
+
                     # Exact same feature-space augmentations as RawFeatureDataset
                     noise_scale = 0.015
                     channel_drop = 0.05
@@ -351,6 +369,9 @@ def train(
                 jet_config=resolved_jet_config,
                 class_conditional=class_conditional,
                 is_mixture=is_mixture,
+                dinov3_model_name=dinov3_model_name,
+                is_convnext= is_convnext,
+                convnext_stage=convnext_stage,
             ),
             checkpoint_path,
         )
@@ -364,6 +385,7 @@ def train(
                 image_path=img_path,
                 image_interpolate_factor=image_interpolate_factor,
                 feature_map_interpolate_factor=feature_map_interpolate_factor,
+                convnext_stage=convnext_stage,
             )
 
             spatial_bpd_map = val_bpds.reshape(out_shape)
@@ -375,7 +397,7 @@ def train(
             )
             native_scoremap_tensor = F.interpolate(
                 padded_features,
-                scale_factor=anomaly_scores_interpolate_factor,
+                scale_factor=size_reduction_factor if is_convnext else anomaly_scores_interpolate_factor,
                 mode="bilinear",
                 align_corners=False,
             ).squeeze()
@@ -429,6 +451,9 @@ def train(
                     jet_config=resolved_jet_config,
                     class_conditional=class_conditional,
                     is_mixture=is_mixture,
+                    dinov3_model_name=dinov3_model_name,
+                    is_convnext= is_convnext,
+                    convnext_stage=convnext_stage,
                 ),
                 best_checkpoint_path,
             )

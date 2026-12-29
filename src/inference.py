@@ -9,6 +9,7 @@ from src import Jet, ClassMixtureJet
 from src.util import bits_per_dim_per_patch
 from torch.distributions import Normal
 
+CONVNEXT_SIZE_REDUCTION_FACTORS = {1: 4, 2: 8, 3: 16, 4: 32}
 
 def _score_patch_batch(jet_model, x_batch: torch.Tensor, patch_dim_count: int):
     """Scores a batch of (B, 3, 3, C) patches using either unconditioned JeT
@@ -91,6 +92,7 @@ def run_patch_inference(
     hf_token: str = None,
     image_interpolate_factor=2,
     feature_map_interpolate_factor=2,
+    convnext_stage: int = None,
 ):
     """
     Runs dynamic pipeline inference on a single image without resizing:
@@ -171,21 +173,31 @@ def run_patch_inference(
     # ==========================================
     # 3. Dynamic DINOv3 Feature Extraction
     # ==========================================
-    patch_size = 16
-    h_patches = scaled_h // patch_size
-    w_patches = scaled_w // patch_size
+    is_convnext = "convnext" in dinov3_model_name.lower() and convnext_stage is not None
+    size_reduction_factor = CONVNEXT_SIZE_REDUCTION_FACTORS[convnext_stage] if is_convnext else 16
+    h_patches = scaled_h // size_reduction_factor
+    w_patches = scaled_w // size_reduction_factor
 
     print(f"[INFO] Image shape: ({orig_h}x{orig_w}). Expected feature grid: ({h_patches}x{w_patches})")
     print("[INFO] Extracting DINOv3 feature map...")
     with torch.no_grad():
-        outputs = dino_model(img_tensor)
+        if is_convnext:
+            outputs = dino_model(img_tensor, output_hidden_states=True)
+            spatial_features = (
+                outputs.hidden_states[convnext_stage]
+                .permute(0, 2, 3, 1)
+                .contiguous()
+            )
+            D = spatial_features.shape[-1]
+        else:
+            outputs = dino_model(img_tensor)
 
-        num_prefix_tokens = 1 + dino_model.config.num_register_tokens
-        patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
+            num_prefix_tokens = 1 + dino_model.config.num_register_tokens
+            patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
 
-        B, N, D = patch_tokens.shape
-        assert N == h_patches * w_patches, f"Expected {h_patches*w_patches} patch tokens, got {N}."
-        spatial_features = patch_tokens.reshape(B, h_patches, w_patches, D)
+            B, N, D = patch_tokens.shape
+            assert N == h_patches * w_patches, f"Expected {h_patches*w_patches} patch tokens, got {N}."
+            spatial_features = patch_tokens.reshape(B, h_patches, w_patches, D)
 
     # ==========================================
     # 4. Extract Overlapping 3x3 Patch Grids
@@ -253,6 +265,7 @@ def run_patch_inference_without_logs(
     patch_batch_size: int = 256,
     image_interpolate_factor=2,
     feature_map_interpolate_factor=2,
+    convnext_stage: int = None,
 ):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -288,19 +301,29 @@ def run_patch_inference_without_logs(
     # ==========================================
     # 3. Dynamic DINOv3 Feature Extraction
     # ==========================================
-    patch_size = 16
-    h_patches = scaled_h // patch_size
-    w_patches = scaled_w // patch_size
+    is_convnext = convnext_stage is not None
+    size_reduction_factor = CONVNEXT_SIZE_REDUCTION_FACTORS[convnext_stage] if is_convnext else 16
+    h_patches = scaled_h // size_reduction_factor
+    w_patches = scaled_w // size_reduction_factor
 
     with torch.no_grad():
-        outputs = dino_model(img_tensor)
+        if is_convnext:
+            outputs = dino_model(img_tensor, output_hidden_states=True)
+            spatial_features = (
+                outputs.hidden_states[convnext_stage]
+                .permute(0, 2, 3, 1)
+                .contiguous()
+            )
+            D = spatial_features.shape[-1]
+        else:
+            outputs = dino_model(img_tensor)
 
-        num_prefix_tokens = 1 + dino_model.config.num_register_tokens
-        patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
+            num_prefix_tokens = 1 + dino_model.config.num_register_tokens
+            patch_tokens = outputs.last_hidden_state[:, num_prefix_tokens:]
 
-        B, N, D = patch_tokens.shape
-        assert N == h_patches * w_patches, f"Expected {h_patches*w_patches} patch tokens, got {N}."
-        spatial_features = patch_tokens.reshape(B, h_patches, w_patches, D)
+            B, N, D = patch_tokens.shape
+            assert N == h_patches * w_patches, f"Expected {h_patches*w_patches} patch tokens, got {N}."
+            spatial_features = patch_tokens.reshape(B, h_patches, w_patches, D)
 
     # ==========================================
     # 4. Extract Overlapping 3x3 Patch Grids
