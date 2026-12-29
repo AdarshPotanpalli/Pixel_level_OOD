@@ -119,6 +119,12 @@ if args.image_dataset:
 else:
     patch_dim = 384
 
+# Scale accumulate_steps so optimizer updates per epoch match ViT (1/16 stride)
+if is_convnext:
+    accumulate_steps = {1: 256, 2: 64, 3: 16, 4: 4}[convnext_stage]
+else:
+    accumulate_steps = 16
+
 device = "cuda" if t.cuda.is_available() else "cpu"
 
 jet_config = dict(
@@ -155,7 +161,7 @@ if __name__ == "__main__":
         weighted_attention=args.weighted_attention,
         image_batch_size=32,
         batch_size=512,
-        accumulate_steps=16,
+        accumulate_steps=accumulate_steps,
         device=device,
         epochs=args.epochs,
         warmup_percentage=0.1,
